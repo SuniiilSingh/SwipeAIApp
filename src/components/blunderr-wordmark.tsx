@@ -117,6 +117,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginLeft: 0.5,
     transform: [{ scaleX: -1 }],
+    ...Platform.select({
+      web: {
+        display: 'inline-flex',
+      } as any,
+      default: {},
+    }),
   },
   flippedRText: {
     fontWeight: '900',

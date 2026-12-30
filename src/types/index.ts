@@ -48,6 +48,7 @@ export interface UserProfile {
   digilockerVerified: boolean;
   whatsappVerified: boolean;
   faceVerified?: boolean;
+  isDiscreetMode?: boolean;
   needsLivenessRetry?: boolean;
   livenessStatus?: 'VERIFIED' | 'PENDING' | 'RETRY_NEEDED' | string;
   verificationStatus?: 'UNVERIFIED' | 'PENDING' | 'VERIFIED' | 'REJECTED' | 'RETRY_NEEDED' | string;
@@ -92,6 +93,11 @@ export interface UserProfile {
   drinkingHabit?: string;
   hobbies?: string;
   vacationPreference?: string;
+  mbti?: string;
+  loveLanguage?: string;
+  chronotype?: string;
+  petPreference?: string;
+  personalityBadges?: string[];
   completionPercentage?: number;
   city?: string;
   neighborhood?: string;
@@ -105,6 +111,29 @@ export interface UserProfile {
   selectedMemeUrl?: string;
   selectedMemeTitle?: string;
   photosVerificationJson?: string;
+  rewindsBalance?: number;
+  likePeeksBalance?: number;
+  isBoostActive?: boolean;
+  boostExpiry?: string;
+  referralCode?: string;
+  verifiedReferralCount?: number;
+  referralRewardClaimed?: boolean;
+  audioCallCredits?: number;
+  videoCallCredits?: number;
+  verifiedDomain?: string;
+  verifiedOrgName?: string;
+  verifiedOrgType?: string;
+  vouchToken?: string;
+  friendVouches?: FriendVouch[];
+}
+
+export interface FriendVouch {
+  id: string;
+  authorName: string;
+  relationshipTag: string;
+  vouchTag: string;
+  quote: string;
+  createdAt?: string;
 }
 
 export interface CandidateCard {
@@ -143,6 +172,7 @@ export interface CandidateCard {
   };
   compatibilityScore: number;
   bio: string;
+  isDiscreetMode?: boolean;
   fullName?: string;
   company?: string;
   occupation?: string;
@@ -163,6 +193,11 @@ export interface CandidateCard {
   drinkingHabit?: string;
   hobbies?: string;
   vacationPreference?: string;
+  mbti?: string;
+  loveLanguage?: string;
+  chronotype?: string;
+  petPreference?: string;
+  personalityBadges?: string[];
   languagesSpoken?: string[];
   city?: string;
   neighborhood?: string;
@@ -179,6 +214,9 @@ export interface CandidateCard {
   isFaceVerified?: boolean;
   photosVerificationJson?: string;
   isSharedCommunity?: boolean;
+  verifiedOrgName?: string;
+  verifiedOrgType?: string;
+  friendVouches?: FriendVouch[];
 }
 
 export interface SparkNoteQuota {
@@ -239,6 +277,7 @@ export interface MatchItem {
   icebreakerQuiz?: IcebreakerQuiz;
   lastMessage?: string;
   lastMessageTime?: string;
+  lastMessageSenderId?: string;
   otherProfile?: CandidateCard;
   e2eeSecret?: string;
   datePlannedAt?: string;
@@ -434,6 +473,12 @@ export interface ActivePlanResponse {
   passExpiryDate?: string;
   passExpiryDaysLeft?: number;
   passValidUntil?: string;
+  rewindsBalance?: number;
+  likePeeksBalance?: number;
+  audioCallCredits?: number;
+  videoCallCredits?: number;
+  boostActive?: boolean;
+  boostExpiry?: string;
   recentTransactions: TransactionHistoryItem[];
 }
 export interface FaqItem {
@@ -525,6 +570,59 @@ export interface UpdateBirthDetailsPayload {
   birthCity?: string;
   birthLat?: number;
   birthLng?: number;
+}
+
+export interface RecommendationWeights {
+  interests: number;
+  lifestyle: number;
+  intent: number;
+  career: number;
+  proximity: number;
+  trustCosmic: number;
+}
+
+export interface RecommendationDimensionScore {
+  key: string;
+  label: string;
+  percent: number;
+  weight: number;
+  detail: string;
+}
+
+export interface PreferenceAnalysisSummary {
+  hasConfiguredDesire: boolean;
+  preferenceSource?: string;
+  derivedSummary?: string;
+  viewerAge?: number;
+  preferredMinAge: number;
+  preferredMaxAge: number;
+  preferredMaxDistanceKm: number;
+  preferredIntent: string;
+  preferredDiet: string;
+  viewerInterests: string[];
+  preferredProfessions: string[];
+  greenFlags: string[];
+  learnedAffinityTraits: string[];
+  pastLikesAnalyzed: number;
+  totalCandidatesEvaluated: number;
+  activeWeights: RecommendationWeights;
+}
+
+export interface RecommendedProfileItem {
+  userId: string;
+  rank: number;
+  recommendationPercent: number;
+  tierLabel: string;
+  learnedAffinityDelta: number;
+  matchReasons: string[];
+  dimensionBreakdown: RecommendationDimensionScore[];
+  profile: CandidateCard;
+}
+
+export interface RecommendationsResponse {
+  status: string;
+  analysis: PreferenceAnalysisSummary;
+  recommendations: RecommendedProfileItem[];
 }
 
 

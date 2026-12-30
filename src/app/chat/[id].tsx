@@ -3,7 +3,6 @@ import {
   ActivityIndicator,
   Alert,
   FlatList,
-  Image,
   Keyboard,
   KeyboardAvoidingView,
   Modal,
@@ -49,12 +48,23 @@ import FlowerBokehOverlay from '@/components/flower-bokeh-overlay';
 import LuxuryDateProposalModal, { DateProposalPayload } from '@/components/luxury-date-proposal-modal';
 import RescheduleDateModal, { CounterProposalPayload } from '@/components/reschedule-date-modal';
 import DateProposalBubble, { parseDateProposal, DateProposalData } from '@/components/date-proposal-bubble';
+import IcebreakerGameBubble, { ICEBREAKER_GAMES, parseIcebreakerGame } from '@/components/icebreaker-game-bubble';
 import ScheduledDateCardModal from '@/components/scheduled-date-card-modal';
 import PostponeDateModal, { PostponeDatePayload } from '@/components/postpone-date-modal';
 import CancelDateModal from '@/components/cancel-date-modal';
 import SafeDateDisclaimerModal from '@/components/safedate-disclaimer-modal';
 import PoliteFarewellModal from '@/components/polite-farewell-modal';
 import { useAppTheme, useThemedStyles } from '@/context/theme-context';
+
+const DEFAULT_QUICK_SPARKS: string[] = [
+  'Chai or Coffee on a first date? ☕',
+  'Weekend plan sorted hai ya spontaneous ho? 😎',
+  'Spotify playlist swap karein? 🎵',
+  'Best street food spot in your city: Go! 🌮',
+  'What is your pet peeve when traveling? ✈️',
+  'Rate your vibe today: 😴 or 🥳',
+  'Early bird or 2 AM deep thinker? 🌙',
+];
 
 export default function ChatScreen() {
   const router = useRouter();
@@ -111,6 +121,17 @@ export default function ChatScreen() {
   } | null>(null);
   const [actionLoading, setActionLoading] = useState(false);
   const [mutualSparks, setMutualSparks] = useState<string[]>([]);
+  const [isQuickSparksOpen, setIsQuickSparksOpen] = useState(true);
+
+  const activeQuickSparks = useMemo(() => {
+    const list = [...mutualSparks];
+    for (const spark of DEFAULT_QUICK_SPARKS) {
+      if (!list.includes(spark)) {
+        list.push(spark);
+      }
+    }
+    return list;
+  }, [mutualSparks]);
   const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
   const [showIcebreakerRecap, setShowIcebreakerRecap] = useState(true);
   const [isQuizExpanded, setIsQuizExpanded] = useState(false);
@@ -131,6 +152,8 @@ export default function ChatScreen() {
   const [isPartnerTyping, setIsPartnerTyping] = useState(false);
   const typingTimerRef = useRef<any>(null);
   const lastTypingSentRef = useRef<number>(0);
+
+  const [isGameTrayOpen, setIsGameTrayOpen] = useState(false);
 
   useEffect(() => {
     const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
@@ -467,8 +490,27 @@ export default function ChatScreen() {
           prev.map((m) => (m.id === tempId ? { ...newMsg, content: rawContent, isFromMe: true } : m))
         );
       }
-    } catch (err) {
+    } catch (err: any) {
       console.warn('Failed to send message:', err);
+      // Remove optimistic bubble on limit error
+      setMessages((prev) => prev.filter((m) => m.id !== tempId));
+      hapticFeedback.warning();
+      const errMsg = err?.message || '';
+      if (errMsg.includes('exhausted') || errMsg.includes('limit') || errMsg.includes('VIP') || errMsg.includes('Weekend Pass')) {
+        Alert.alert(
+          'Free Daily Limit Exhausted',
+          'You have exhausted your free daily limit of 20 messages. If you want to continue chatting, unlock BlunderR VIP or a Weekend Pass!',
+          [
+            { text: 'Cancel', style: 'cancel' },
+            {
+              text: 'Buy Premium →',
+              onPress: () => router.push('/(tabs)/store'),
+            },
+          ]
+        );
+      } else {
+        Alert.alert('Message Failed', errMsg || 'Could not deliver message. Please check your connection.');
+      }
     }
   };
 
@@ -1143,10 +1185,12 @@ export default function ChatScreen() {
           base64: true,
         });
       } else {
-        const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-        if (!perm.granted) {
-          Alert.alert('Permission Denied', 'Photo library permission is required to select photos.');
-          return;
+        if (Platform.OS !== 'android') {
+          const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+          if (!perm.granted) {
+            Alert.alert('Permission Denied', 'Photo library permission is required to select photos.');
+            return;
+          }
         }
         result = await ImagePicker.launchImageLibraryAsync({
           mediaTypes: ['images'],
@@ -1391,6 +1435,17 @@ export default function ChatScreen() {
     });
   }, [messages, isDateConfirmed, matchDetails?.status]);
 
+  const gameAnswersByGameId = React.useMemo(() => {
+    const map: Record<string, string> = {};
+    messages.forEach((m) => {
+      const parsed = parseIcebreakerGame(m.content);
+      if (parsed.type === 'ANSWER' && parsed.data?.gameId && parsed.data?.responderPick) {
+        map[parsed.data.gameId] = parsed.data.responderPick;
+      }
+    });
+    return map;
+  }, [messages]);
+
   const renderMessageItem = ({ item }: { item: ChatMessage }) => {
     const parsedProposal = parseDateProposal(item.content);
     if (parsedProposal.type !== 'NONE' && parsedProposal.data) {
@@ -1418,6 +1473,27 @@ export default function ChatScreen() {
             } else {
               setShowDatePlanModal(true);
             }
+          }}
+        />
+      );
+    }
+
+    const parsedGame = parseIcebreakerGame(item.content);
+    if (parsedGame.type !== 'NONE' && parsedGame.data) {
+      return (
+        <IcebreakerGameBubble
+          type={parsedGame.type}
+          data={parsedGame.data}
+          isFromMe={Boolean(item.isFromMe)}
+          partnerName={matchProfile?.displayName || candidateName || 'your match'}
+          resolvedAnswer={gameAnswersByGameId[parsedGame.data.gameId]}
+          onSelectOption={(opt) => {
+            hapticFeedback.medium();
+            const answerPayload = {
+              ...parsedGame.data!,
+              responderPick: opt,
+            };
+            handleSendMessage(`[BLUNDERR_GAME_ANSWER]${JSON.stringify(answerPayload)}`);
           }}
         />
       );
@@ -1784,15 +1860,29 @@ export default function ChatScreen() {
           }
         />
 
-        {/* Mutual Chemistry Quick Chips (Alternative 1 + 4 for 0-friction first message) */}
-        {messages.length === 0 && mutualSparks.length > 0 && (
+        {/* Quick Spark 1-Tap Icebreakers Carousel */}
+        {isQuickSparksOpen && activeQuickSparks.length > 0 && !isRecording && (
           <View style={styles.quickChipsContainer}>
-            <Text style={styles.quickChipsLabel}>✨ Mutual Chemistry Sparks (Tap to use):</Text>
+            <View style={styles.quickChipsHeaderRow}>
+              <View style={styles.quickChipsHeaderLeft}>
+                <Text style={styles.quickChipsBolt}>⚡</Text>
+                <Text style={styles.quickChipsLabel}>Quick Spark • 1-Tap Icebreakers</Text>
+              </View>
+              <TouchableOpacity
+                onPress={() => {
+                  hapticFeedback.light();
+                  setIsQuickSparksOpen(false);
+                }}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                accessibilityLabel="Close Quick Sparks">
+                <Text style={styles.quickChipsCloseText}>✕</Text>
+              </TouchableOpacity>
+            </View>
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
               contentContainerStyle={styles.quickChipsScroll}>
-              {mutualSparks.map((spark, idx) => (
+              {activeQuickSparks.map((spark, idx) => (
                 <TouchableOpacity
                   key={idx}
                   style={styles.quickChip}
@@ -1803,6 +1893,58 @@ export default function ChatScreen() {
                   }}>
                   <Text style={styles.quickChipText} numberOfLines={1}>"{spark}"</Text>
                 </TouchableOpacity>
+              ))}
+            </ScrollView>
+          </View>
+        )}
+
+        {/* In-Chat Icebreaker Mini-Games Tray */}
+        {isGameTrayOpen && !isRecording && (
+          <View style={styles.quickChipsContainer}>
+            <View style={styles.quickChipsHeaderRow}>
+              <View style={styles.quickChipsHeaderLeft}>
+                <Text style={styles.quickChipsBolt}>🎲</Text>
+                <Text style={styles.quickChipsLabel}>This or That • Tap your pick to challenge</Text>
+              </View>
+              <TouchableOpacity
+                onPress={() => {
+                  hapticFeedback.light();
+                  setIsGameTrayOpen(false);
+                }}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                accessibilityLabel="Close Mini Games">
+                <Text style={styles.quickChipsCloseText}>✕</Text>
+              </TouchableOpacity>
+            </View>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.quickChipsScroll}>
+              {ICEBREAKER_GAMES.map((game) => (
+                <View key={game.id} style={styles.gameTrayCard}>
+                  <Text style={styles.gameTrayPrompt}>{game.prompt}</Text>
+                  <View style={styles.gameTrayOptionsRow}>
+                    {game.options.map((opt, oIdx) => (
+                      <TouchableOpacity
+                        key={oIdx}
+                        style={styles.quickChip}
+                        activeOpacity={0.75}
+                        onPress={() => {
+                          hapticFeedback.medium();
+                          setIsGameTrayOpen(false);
+                          const pollPayload = {
+                            gameId: `${game.id}_${Date.now()}`,
+                            prompt: game.prompt,
+                            options: game.options,
+                            senderPick: opt,
+                          };
+                          handleSendMessage(`[BLUNDERR_GAME_POLL]${JSON.stringify(pollPayload)}`);
+                        }}>
+                        <Text style={styles.quickChipText} numberOfLines={1}>{opt}</Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                </View>
               ))}
             </ScrollView>
           </View>
@@ -1962,9 +2104,38 @@ export default function ChatScreen() {
               <CameraIcon size={20} color="#9CA3AF" />
             </TouchableOpacity>
 
+            {!isQuickSparksOpen && (
+              <TouchableOpacity
+                style={styles.quickSparkToggleBtn}
+                onPress={() => {
+                  hapticFeedback.light();
+                  setIsGameTrayOpen(false);
+                  setIsQuickSparksOpen(true);
+                }}
+                activeOpacity={0.7}
+                accessibilityLabel="Open Quick Sparks">
+                <Text style={styles.quickSparkToggleText}>⚡</Text>
+              </TouchableOpacity>
+            )}
+
+            <TouchableOpacity
+              style={[
+                styles.quickSparkToggleBtn,
+                isGameTrayOpen && { backgroundColor: 'rgba(139, 92, 246, 0.25)', borderColor: '#8B5CF6' },
+              ]}
+              onPress={() => {
+                hapticFeedback.light();
+                setIsQuickSparksOpen(false);
+                setIsGameTrayOpen((prev) => !prev);
+              }}
+              activeOpacity={0.7}
+              accessibilityLabel="Play Icebreaker Game">
+              <Text style={styles.quickSparkToggleText}>🎲</Text>
+            </TouchableOpacity>
+
             <TextInput
               style={styles.inputField}
-              placeholder="Type message or tap a Mutual Spark..."
+              placeholder="Type message or tap Quick Spark..."
               placeholderTextColor="#6B7280"
               value={inputText}
               onChangeText={handleTyping}
@@ -2938,12 +3109,32 @@ const baseStyles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: '#202434',
   },
+  quickChipsHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    marginBottom: 6,
+  },
+  quickChipsHeaderLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  quickChipsBolt: {
+    fontSize: 12,
+  },
   quickChipsLabel: {
     color: '#FFB703',
     fontSize: 11,
     fontWeight: '800',
-    paddingHorizontal: 16,
-    marginBottom: 6,
+    letterSpacing: 0.3,
+  },
+  quickChipsCloseText: {
+    color: '#6B7280',
+    fontSize: 13,
+    fontWeight: '700',
+    paddingHorizontal: 4,
   },
   quickChipsScroll: {
     paddingHorizontal: 12,
@@ -2962,6 +3153,39 @@ const baseStyles = StyleSheet.create({
     color: '#E0E4F0',
     fontSize: 12,
     fontWeight: '600',
+  },
+  quickSparkToggleBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: 'rgba(255, 183, 3, 0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 183, 3, 0.3)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 4,
+  },
+  quickSparkToggleText: {
+    fontSize: 14,
+  },
+  gameTrayCard: {
+    backgroundColor: 'rgba(139, 92, 246, 0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(139, 92, 246, 0.35)',
+    borderRadius: 14,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    marginRight: 8,
+  },
+  gameTrayPrompt: {
+    color: '#DDD6FE',
+    fontSize: 11,
+    fontWeight: '800',
+    marginBottom: 6,
+  },
+  gameTrayOptionsRow: {
+    flexDirection: 'row',
+    gap: 6,
   },
   expiryBanner: {
     flexDirection: 'row',

@@ -3,7 +3,6 @@ import {
   ActivityIndicator,
   Alert,
   Dimensions,
-  Image,
   Modal,
   Platform,
   SafeAreaView,
@@ -12,6 +11,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Image as ExpoImage } from 'expo-image';
 import { CameraType, CameraView, useCameraPermissions } from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
 import * as FileSystemLegacy from 'expo-file-system/legacy';
@@ -57,11 +57,15 @@ export default function SelfieCameraModal({
 
   const handleCapture = async () => {
     if (!cameraRef.current || isCapturing) return;
+    if (!isCameraReady && Platform.OS !== 'web') {
+      Alert.alert('Camera Initializing', 'Camera focus is still initializing. Please try again in a moment.');
+      return;
+    }
 
     try {
       setIsCapturing(true);
       const photo = await cameraRef.current.takePictureAsync({
-        quality: 0.85,
+        quality: 0.75,
         base64: true,
         skipProcessing: false,
       });
@@ -204,7 +208,7 @@ export default function SelfieCameraModal({
           ) : previewUri ? (
             /* PREVIEW CONFIRMATION MODE */
             <View style={styles.viewfinderContainer}>
-              <Image source={{ uri: previewUri }} style={styles.previewImage} resizeMode="cover" />
+              <ExpoImage source={{ uri: previewUri }} style={styles.previewImage} contentFit="cover" />
               <View style={styles.ovalGuideOverlay}>
                 <View style={styles.ovalBorderSuccess} />
               </View>

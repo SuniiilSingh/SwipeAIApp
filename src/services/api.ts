@@ -340,7 +340,24 @@ export const api = {
     if (cleaned.startsWith('+')) return cleaned;
     if (cleaned.length === 10) return `+91${cleaned}`;
     if (cleaned.startsWith('91') && cleaned.length === 12) return `+${cleaned}`;
+    if (cleaned.startsWith('0') && cleaned.length === 11) return `+91${cleaned.slice(1)}`;
     return `+${cleaned}`;
+  },
+
+  // Validate Indian mobile numbers (must be 10 digits starting with 6, 7, 8, or 9 and not all identical)
+  isValidIndianMobile: (p: string) => {
+    if (!p) return false;
+    let digits = p.replace(/[^0-9]/g, '');
+    if (digits.startsWith('91') && digits.length === 12) {
+      digits = digits.slice(2);
+    } else if (digits.startsWith('0') && digits.length === 11) {
+      digits = digits.slice(1);
+    }
+    if (digits.length !== 10) return false;
+    if (!/^[6-9]/.test(digits)) return false;
+    // Disallow all identical digits (e.g. 9999999999)
+    if (/^(\d)\1{9}$/.test(digits)) return false;
+    return true;
   },
 
   // Auth
@@ -431,6 +448,86 @@ export const api = {
       throw new Error(data.message || 'Firebase authentication failed');
     }
     setAuthToken(data.token, data.userId);
+    return data;
+  },
+
+  loginWithGoogle: async (params: {
+    idToken?: string;
+    email: string;
+    displayName?: string;
+    photoUrl?: string;
+    gender?: string;
+    intent?: string;
+    birthDate?: string;
+    latitude?: number;
+    longitude?: number;
+    city?: string;
+    location?: string;
+  }) => {
+    const res = await fetchWithTimeout(`${BASE_URL}/v1/auth/google-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.message || 'Google authentication failed');
+    }
+    setAuthToken(data.token, data.userId);
+    return data;
+  },
+
+  sendEmailOtp: async (email: string) => {
+    const res = await fetchWithTimeout(`${BASE_URL}/v1/auth/email/send-otp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.message || 'Failed to dispatch email verification code');
+    }
+    return data;
+  },
+
+  verifyEmailOtp: async (params: {
+    email: string;
+    otp: string;
+    gender?: string;
+    intent?: string;
+    birthDate?: string;
+    latitude?: number;
+    longitude?: number;
+    city?: string;
+    location?: string;
+  }) => {
+    const res = await fetchWithTimeout(`${BASE_URL}/v1/auth/email/verify-otp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.message || 'Invalid or expired verification code');
+    }
+    setAuthToken(data.token, data.userId);
+    return data;
+  },
+
+  linkPhoneNumber: async (phoneE164: string) => {
+    const normalized = api.normalizePhone(phoneE164);
+    const res = await fetchWithTimeout(`${BASE_URL}/v1/auth/link-phone`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+      },
+      body: JSON.stringify({ phoneE164: normalized }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.message || 'Failed to link mobile number');
+    }
     return data;
   },
 
@@ -531,23 +628,48 @@ export const api = {
       }, 20000);
       if (res.ok) {
         const data = await res.json();
-        if (data?.isLiveHuman && cachedProfile) {
-          cachedProfile.livenessScore = data.livenessScore || 0.95;
-          cachedProfile.verificationStatus = 'PENDING';
-          cachedProfile.faceVerified = false;
+        if (cachedProfile) {
+          if (data?.isLiveHuman) {
+            cachedProfile.livenessScore = data.livenessScore || 0.95;
+            cachedProfile.verificationStatus = 'PENDING';
+            cachedProfile.faceVerified = false;
+            cachedProfile.needsLivenessRetry = false;
+            if (data.selfieUrl) {
+              cachedProfile.selfieUrl = normalizeImageUrl(data.selfieUrl);
+            }
+          } else {
+            cachedProfile.faceVerified = false;
+            cachedProfile.needsLivenessRetry = true;
+          }
           AsyncStorage.setItem(STORAGE_KEYS.USER_PROFILE, JSON.stringify(cachedProfile)).catch(() => {});
         }
         return data;
       }
-    } catch (e) {}
+      return {
+        isLiveHuman: false,
+        livenessScore: 0.0,
+        status: `HTTP_${res.status}`,
+        message: 'Biometric verification service returned an error. Please try again.',
+      };
+    } catch (e: any) {
+      if (!passed || Boolean(selfieFrameBase64)) {
+        return {
+          isLiveHuman: false,
+          livenessScore: 0.0,
+          status: 'NETWORK_ERROR',
+          message: e?.message || 'Could not reach biometric verification server. Check your connection and retry.',
+        };
+      }
+    }
     if (!passed) {
       return {
         isLiveHuman: false,
         livenessScore: 0.35,
-        message: '3D Liveness verification could not confirm head movement. Please try again.',
+        status: 'FAILED',
+        message: '3D Liveness verification could not confirm movement. Please try again.',
       };
     }
-    return { isLiveHuman: true, livenessScore: 0.95, message: '3D Biometric Liveness submitted (Verification Pending).' };
+    return { isLiveHuman: true, livenessScore: 0.95, status: 'VERIFIED', message: '3D Biometric Liveness verified (dev pass).' };
   },
 
   submitSelfieAsync: async (selfieBase64OrUrl: string): Promise<{
@@ -556,6 +678,13 @@ export const api = {
     message: string;
     selfieUrl?: string;
   }> => {
+    if (!selfieBase64OrUrl || selfieBase64OrUrl.startsWith('file:') || selfieBase64OrUrl.startsWith('content:')) {
+      return {
+        verified: false,
+        status: 'INVALID_SELFIE_PAYLOAD',
+        message: 'Selfie image must be uploaded before verification.',
+      };
+    }
     if (cachedProfile) {
       cachedProfile.verificationStatus = 'PENDING';
       cachedProfile.faceVerified = false;
@@ -1131,8 +1260,8 @@ export const api = {
     } catch (e) {}
 
     return {
-      remainingDailySwipes: cachedProfile.hasActivePass ? 999 : 25,
-      dailyHardCap: 25,
+      remainingDailySwipes: cachedProfile.hasActivePass ? 999 : 20,
+      dailyHardCap: 20,
       candidates: [],
     };
   },
@@ -1149,13 +1278,20 @@ export const api = {
         body: JSON.stringify({ targetId, actionType, contextType, contextTargetId, commentText }),
       });
       if (res.ok) return await res.json();
-    } catch (e) {}
+      const errJson = await res.json().catch(() => null);
+      const errMsg = errJson?.message || errJson?.error || `Interaction failed (${res.status})`;
+      throw new Error(errMsg);
+    } catch (e: any) {
+      if (e?.message && (e.message.includes('exhausted') || e.message.includes('limit') || e.message.includes('Weekend Pass') || e.message.includes('VIP'))) {
+        throw e;
+      }
+    }
 
     return {
       isMatch: false,
       matchId: null,
       message: 'Recorded.',
-      remainingDailySwipes: 25,
+      remainingDailySwipes: 20,
     };
   },
 
@@ -1642,7 +1778,14 @@ export const api = {
           mediaUrl: saved.mediaUrl ? normalizeImageUrl(saved.mediaUrl) : resolvedMediaUrl,
         };
       }
-    } catch (e) {}
+      const errJson = await res.json().catch(() => null);
+      const errMsg = errJson?.message || errJson?.error || `Failed to send message (${res.status})`;
+      throw new Error(errMsg);
+    } catch (e: any) {
+      if (e?.message && (e.message.includes('exhausted') || e.message.includes('limit') || e.message.includes('VIP') || e.message.includes('Weekend Pass'))) {
+        throw e;
+      }
+    }
 
     const isSensitive = resolvedMediaUrl?.includes('sensitive') || resolvedMediaUrl?.includes('nsfw');
     const newMsg: ChatMessage = {
@@ -1708,6 +1851,7 @@ export const api = {
       throw new Error('Payments are disabled for this build.');
     }
     try {
+      if (!authToken) await initAuth();
       const res = await fetchWithTimeout(`${BASE_URL}/v1/payments/upi/create-order`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
@@ -1717,6 +1861,7 @@ export const api = {
     } catch (e) {}
 
     const prices: Record<string, number> = {
+      SUPER_SPARK_1: 1,
       WEEKEND_PASS_79: 79,
       WEEKEND_PASS_99: 99,
       SUPER_SPARK_19: 19,
@@ -1736,7 +1881,7 @@ export const api = {
     };
     const amt = prices[sku] || 29;
     const orderId = `order_sachet_${Date.now()}`;
-    const merchantVpa = 'yb.8120969849@sbi';
+    const merchantVpa = 'Bharatgenericenterprises@ybl';
     const merchantName = encodeURIComponent('Bharat Generic Enterprises');
     const note = encodeURIComponent(`BlunderR ${sku}`);
     const upiIntentUrl = `upi://pay?pa=${merchantVpa}&pn=${merchantName}&mc=5734&am=${amt}&cu=INR&tn=${note}&tr=${orderId}`;
@@ -1778,6 +1923,7 @@ export const api = {
 
   confirmDirectUpiPayment: async (orderId: string, utr?: string) => {
     try {
+      if (!authToken) await initAuth();
       const res = await fetchWithTimeout(`${BASE_URL}/v1/payments/upi/confirm-direct`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
@@ -1786,6 +1932,96 @@ export const api = {
       if (res.ok) return await res.json();
     } catch (e) {}
     return api.confirmUpiPayment(orderId, utr);
+  },
+
+  createUpiOrderStrict: async (sku: string, vpa?: string) => {
+    if (!FEATURE_FLAGS.ENABLE_STORE && !FEATURE_FLAGS.ENABLE_UPI_PAYMENTS) {
+      throw new Error('Payments are disabled for this build.');
+    }
+    if (!authToken) await initAuth();
+    if (!authToken) {
+      throw new Error('Please sign in again before initiating a UPI payment.');
+    }
+    const res = await fetchWithTimeout(`${BASE_URL}/v1/payments/upi/create-order`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ sku, vpa }),
+    });
+    if (!res.ok) {
+      let errMsg = `Could not create UPI order (HTTP ${res.status})`;
+      try {
+        const errBody = await res.json();
+        if (errBody?.message) errMsg = errBody.message;
+      } catch {}
+      throw new Error(errMsg);
+    }
+    return await res.json();
+  },
+
+  confirmDirectUpiPaymentStrict: async (orderId: string, utr?: string) => {
+    if (!authToken) await initAuth();
+    if (!authToken) {
+      throw new Error('Please sign in again to confirm your payment.');
+    }
+    const res = await fetchWithTimeout(`${BASE_URL}/v1/payments/upi/confirm-direct`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ orderId, utr }),
+    });
+    if (!res.ok) {
+      let errMsg = `Payment confirmation failed (HTTP ${res.status})`;
+      try {
+        const errBody = await res.json();
+        if (errBody?.message) errMsg = errBody.message;
+      } catch {}
+      throw new Error(errMsg);
+    }
+    const data = await res.json();
+    if (data?.status && data.status !== 'success') {
+      throw new Error(data.message || 'Invalid UTR or payment not confirmed yet.');
+    }
+    return data;
+  },
+
+  // Strict Native In-App Purchase Verification (Google Play / Apple StoreKit)
+  // Does not fabricate offline success when verification fails.
+  verifyIapPurchaseStrict: async (data: {
+    platform: 'android' | 'ios';
+    productId: string;
+    purchaseToken: string;
+    orderId?: string;
+    sku?: string;
+    isSubscription?: boolean;
+  }) => {
+    if (!FEATURE_FLAGS.ENABLE_STORE && !FEATURE_FLAGS.ENABLE_UPI_PAYMENTS) {
+      throw new Error('In-app purchases are disabled for this build.');
+    }
+    if (!authToken) await initAuth();
+    if (!authToken) {
+      throw new Error('Please sign in again before completing your purchase.');
+    }
+
+    const res = await fetchWithTimeout(`${BASE_URL}/v1/payments/iap/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+        'X-Client-Platform': Platform.OS,
+        'X-App-Version': Constants.expoConfig?.version || '1.0.0',
+      },
+      body: JSON.stringify(data),
+    });
+
+    if (!res.ok) {
+      let errMsg = `Receipt verification failed (HTTP ${res.status})`;
+      try {
+        const errBody = await res.json();
+        if (errBody?.message) errMsg = errBody.message;
+      } catch {}
+      throw new Error(errMsg);
+    }
+
+    return await res.json();
   },
 
   // Native In-App Purchase (Google Play / Apple StoreKit)
@@ -1855,6 +2091,7 @@ export const api = {
     } catch (e) {}
 
     const prices: Record<string, number> = {
+      SUPER_SPARK_1: 1,
       WEEKEND_PASS_79: 79,
       WEEKEND_PASS_99: 99,
       SUPER_SPARK_19: 19,
@@ -2053,24 +2290,83 @@ export const api = {
     ];
   },
 
-  startSos: async (safeSpotId: number, matchId?: string, emergencyContacts: string[] = []) => {
+  startSos: async (
+    safeSpotId: number,
+    matchId?: string,
+    emergencyContacts: string[] = [],
+    durationMinutes: number = 60,
+    guardianName?: string,
+    meetingNotes?: string
+  ) => {
     try {
+      if (!authToken) await initAuth();
       const res = await fetchWithTimeout(`${BASE_URL}/v1/safe-date/sos/start`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
-        body: JSON.stringify({ safeSpotId, matchId, emergencyContacts }),
+        body: JSON.stringify({
+          safeSpotId,
+          matchId,
+          emergencyContacts,
+          durationMinutes,
+          guardianName,
+          meetingNotes,
+        }),
       });
       if (res.ok) return await res.json();
     } catch (e) {}
     const sessionId = `sos_trk_${Date.now()}`;
     return {
       trackingSessionId: sessionId,
-      trackingUrl: `https://safe.blunderr.in/sos/live/${sessionId}`,
+      trackingUrl: `https://api.blunderr.in/sos/live/${sessionId}`,
       cafeName: 'Blue Tokai Coffee Roasters',
       discountCoupon: 'BLUNDERR15',
       status: 'ACTIVE',
+      durationMinutes,
+      expiresAt: new Date(Date.now() + durationMinutes * 60000).toISOString(),
       message: 'Safe Date Mode Active: Live location & cafe check-in shared with emergency contacts.',
     };
+  },
+
+  getActiveSos: async () => {
+    try {
+      if (!authToken) await initAuth();
+      const res = await fetchWithTimeout(`${BASE_URL}/v1/safe-date/sos/active`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.status === 204) return null;
+      if (res.ok) return await res.json();
+    } catch (e) {
+      console.warn('[api] Failed to fetch active SOS:', e);
+    }
+    return null;
+  },
+
+  markSafeDateSafe: async (sessionId: string) => {
+    try {
+      if (!authToken) await initAuth();
+      const res = await fetchWithTimeout(`${BASE_URL}/v1/safe-date/sos/${sessionId}/safe`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) return await res.json();
+    } catch (e) {
+      console.warn('[api] Failed to mark SafeDate safe:', e);
+    }
+    return null;
+  },
+
+  triggerSafeDatePanic: async (sessionId: string) => {
+    try {
+      if (!authToken) await initAuth();
+      const res = await fetchWithTimeout(`${BASE_URL}/v1/safe-date/sos/${sessionId}/panic`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) return await res.json();
+    } catch (e) {
+      console.warn('[api] Failed to trigger SafeDate panic:', e);
+    }
+    return null;
   },
 
   // Virtual Chai Masked Calling
@@ -2087,11 +2383,19 @@ export const api = {
     })();
 
     try {
+      if (!authToken) await initAuth();
       const res = await fetch(`${BASE_URL}/v1/calling/virtual-chai/session`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
         body: JSON.stringify({ matchId, isVideo }),
       });
+      if (res.status === 402) {
+        const errPayload = await res.json().catch(() => null);
+        const err: any = new Error(errPayload?.message || 'Virtual Chai requires a VIP Pass or Call Pack.');
+        err.code = 'CALL_PURCHASE_REQUIRED';
+        err.isVideo = isVideo;
+        throw err;
+      }
       if (res.ok) {
         const data = await res.json();
         // If server returns localhost:7880 but app runs on device/emulator, adapt host
@@ -2100,29 +2404,31 @@ export const api = {
         }
         return data;
       }
-    } catch (e) {}
-    return {
-      roomName: `chai_room_${matchId}`,
-      participantToken: `jwt_livekit_${Date.now()}`,
-      serverUrl: defaultLiveKitHost,
-      callerMaskedName: cachedProfile.displayName || 'You',
-      recipientMaskedName: 'Match Partner',
-      phoneMasked: true,
-      isVideo,
-      isSimulated: false,
-    };
+      throw new Error(`Calling service returned HTTP ${res.status}`);
+    } catch (e: any) {
+      if (e?.code === 'CALL_PURCHASE_REQUIRED') {
+        throw e;
+      }
+      throw e;
+    }
   },
 
   sendCallSignal: async (
     matchId: string,
-    signalType: 'CALL_ACCEPTED' | 'CALL_DECLINED' | 'CALL_ENDED'
+    signalType: 'CALL_ACCEPTED' | 'CALL_DECLINED' | 'CALL_ENDED' | 'CALL_VOICE_CLIP',
+    extras?: { audioUrl?: string; durationSec?: number }
   ): Promise<boolean> => {
     try {
       if (!authToken) await initAuth();
       const res = await fetch(`${BASE_URL}/v1/calling/virtual-chai/signal`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
-        body: JSON.stringify({ matchId, signalType }),
+        body: JSON.stringify({
+          matchId,
+          signalType,
+          ...(extras?.audioUrl ? { audioUrl: extras.audioUrl } : {}),
+          ...(extras?.durationSec !== undefined ? { durationSec: extras.durationSec } : {}),
+        }),
       });
       return res.ok;
     } catch (e) {
@@ -2534,6 +2840,275 @@ export const api = {
       isManglikCompatible: true,
       manglikSummary: 'Harmonious Mars placement: Serene, balanced dynamic',
     };
+  },
+
+  activateBoost: async (): Promise<{
+    success: boolean;
+    boostActive?: boolean;
+    boostExpiry?: string;
+    boostsBalance?: number;
+    message?: string;
+  }> => {
+    try {
+      if (!authToken) await initAuth();
+      const res = await fetchWithTimeout(`${BASE_URL}/v1/discovery/boost/activate`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) return await res.json();
+    } catch (e) {
+      console.warn('[api] activateBoost failed:', e);
+    }
+    return { success: false, message: 'Unable to activate Spotlight Boost right now.' };
+  },
+
+  rewindLastPass: async (): Promise<{
+    success: boolean;
+    rewindsBalance?: number;
+    restoredCandidate?: CandidateCard | null;
+    message?: string;
+  }> => {
+    try {
+      if (!authToken) await initAuth();
+      const res = await fetchWithTimeout(`${BASE_URL}/v1/discovery/rewind`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) return await res.json();
+    } catch (e) {
+      console.warn('[api] rewindLastPass failed:', e);
+    }
+    return { success: false, message: 'Unable to rewind right now.' };
+  },
+
+  peekIncomingLike: async (targetUserId?: string): Promise<{
+    success: boolean;
+    likePeeksBalance?: number;
+    revealedCandidate?: CandidateCard;
+    message?: string;
+  }> => {
+    try {
+      if (!authToken) await initAuth();
+      const res = await fetchWithTimeout(`${BASE_URL}/v1/discovery/peek-like`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify(targetUserId ? { targetUserId } : {}),
+      });
+      if (res.ok) return await res.json();
+    } catch (e) {
+      console.warn('[api] peekIncomingLike failed:', e);
+    }
+    return { success: false, message: 'Unable to unlock admirer right now.' };
+  },
+
+  getVoiceSpeedDateCandidates: async (): Promise<
+    Array<{
+      userId: string;
+      maskedName: string;
+      city: string;
+      microCircle?: string;
+      voicePromptUrl: string;
+      voicePromptDuration: number;
+      voicePromptText: string;
+      blurredPhotoUrl?: string;
+      isVerified: boolean;
+      compatibilityScore: number;
+    }>
+  > => {
+    try {
+      if (!authToken) await initAuth();
+      const res = await fetchWithTimeout(`${BASE_URL}/v1/discovery/voice-speed-date`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) return await res.json();
+    } catch (e) {
+      console.warn('[api] getVoiceSpeedDateCandidates failed:', e);
+    }
+    return [];
+  },
+
+  respondVoiceSpeedDate: async (
+    targetId: string,
+    actionType: 'LIKE' | 'PASS'
+  ): Promise<{
+    isMatch: boolean;
+    matchId?: string;
+    message?: string;
+    revealedName?: string | null;
+    revealedPhoto?: string | null;
+  }> => {
+    try {
+      if (!authToken) await initAuth();
+      const res = await fetchWithTimeout(`${BASE_URL}/v1/discovery/voice-speed-date/respond`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ targetId, actionType, contextType: 'VOICE' }),
+      });
+      if (res.ok) return await res.json();
+    } catch (e) {
+      console.warn('[api] respondVoiceSpeedDate failed:', e);
+    }
+    return { isMatch: false };
+  },
+
+  getReferralSummary: async (): Promise<{
+    referralCode: string;
+    verifiedReferralCount: number;
+    referralRewardClaimed: boolean;
+    faceVerified: boolean;
+    rewardDescription: string;
+  } | null> => {
+    try {
+      if (!authToken) await initAuth();
+      const res = await fetchWithTimeout(`${BASE_URL}/v1/profiles/referral`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) return await res.json();
+    } catch (e) {
+      console.warn('[api] getReferralSummary failed:', e);
+    }
+    return null;
+  },
+
+  applyReferralCode: async (code: string): Promise<{
+    success: boolean;
+    unlocked?: boolean;
+    message: string;
+  }> => {
+    try {
+      if (!authToken) await initAuth();
+      const res = await fetchWithTimeout(`${BASE_URL}/v1/profiles/referral/apply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ code }),
+      });
+      const data = await res.json().catch(() => null);
+      if (data) return data;
+    } catch (e) {
+      console.warn('[api] applyReferralCode failed:', e);
+    }
+    return { success: false, message: 'Failed to apply referral code.' };
+  },
+
+  sendDomainBadgeOtp: async (
+    email: string,
+    orgNameOverride?: string
+  ): Promise<{ success: boolean; domain?: string; orgName?: string; orgType?: string; message?: string }> => {
+    try {
+      if (!authToken) await initAuth();
+      const res = await fetchWithTimeout(`${BASE_URL}/v1/profiles/domain-badge/send-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ email, orgNameOverride }),
+      });
+      const data = await res.json().catch(() => null);
+      if (data && typeof data.success === 'boolean') return data;
+      return { success: res.ok, message: data?.message || 'Unable to send OTP to this email.' };
+    } catch (e) {
+      console.warn('[api] sendDomainBadgeOtp failed:', e);
+    }
+    return { success: false, message: 'Network error sending domain OTP.' };
+  },
+
+  verifyDomainBadgeOtp: async (
+    email: string,
+    otp: string,
+    orgNameOverride?: string
+  ): Promise<{ success: boolean; verifiedDomain?: string; verifiedOrgName?: string; verifiedOrgType?: string; message?: string }> => {
+    try {
+      if (!authToken) await initAuth();
+      const res = await fetchWithTimeout(`${BASE_URL}/v1/profiles/domain-badge/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ email, otp, orgNameOverride }),
+      });
+      const data = await res.json().catch(() => null);
+      if (data) return data;
+    } catch (e) {
+      console.warn('[api] verifyDomainBadgeOtp failed:', e);
+    }
+    return { success: false, message: 'Failed to verify OTP code.' };
+  },
+
+  clearDomainBadge: async (): Promise<boolean> => {
+    try {
+      if (!authToken) await initAuth();
+      const res = await fetchWithTimeout(`${BASE_URL}/v1/profiles/domain-badge`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  },
+
+  getMyVouches: async (): Promise<{
+    vouchToken: string;
+    shareUrl: string;
+    vouches: import('@/types').FriendVouch[];
+  } | null> => {
+    try {
+      if (!authToken) await initAuth();
+      const res = await fetchWithTimeout(`${BASE_URL}/v1/profiles/vouches`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) return await res.json();
+    } catch (e) {
+      console.warn('[api] getMyVouches failed:', e);
+    }
+    return null;
+  },
+
+  deleteMyVouch: async (vouchId: string): Promise<boolean> => {
+    try {
+      if (!authToken) await initAuth();
+      const res = await fetchWithTimeout(`${BASE_URL}/v1/profiles/vouches/${vouchId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  },
+
+  getDiscoveryOpeners: async (targetUserId: string): Promise<string[]> => {
+    try {
+      if (!authToken) await initAuth();
+      const res = await fetchWithTimeout(`${BASE_URL}/v1/discovery/openers/${targetUserId}`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        return Array.isArray(data?.openers) ? data.openers : [];
+      }
+    } catch (e) {
+      console.warn('[api] getDiscoveryOpeners failed:', e);
+    }
+    return [];
+  },
+
+  getRecommendations: async (params?: {
+    limit?: number;
+    minMatchPercent?: number;
+    includeLearnedAffinity?: boolean;
+    weights?: Partial<import('@/types').RecommendationWeights>;
+    latitude?: number;
+    longitude?: number;
+  }): Promise<import('@/types').RecommendationsResponse | null> => {
+    try {
+      if (!authToken) await initAuth();
+      const res = await fetchWithTimeout(`${BASE_URL}/v1/discovery/recommendations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify(params || {}),
+      });
+      if (res.ok) return await res.json();
+    } catch (e) {
+      console.warn('[api] getRecommendations failed:', e);
+    }
+    return null;
   },
 
   getAppVersion: async (): Promise<any> => {

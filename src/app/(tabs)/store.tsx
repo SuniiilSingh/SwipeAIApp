@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   Linking,
   Modal,
   Platform,
@@ -9,22 +10,30 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Image as ExpoImage } from 'expo-image';
+import * as Clipboard from 'expo-clipboard';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Redirect, useFocusEffect } from 'expo-router';
 import { FEATURE_FLAGS } from '@/config/features';
 import { api } from '@/services/api';
 import { ActivePlanResponse, SkuCatalogItem, TransactionHistoryItem } from '@/types';
 import {
+  confirmDirectUpiOrder,
   executePurchase,
   getActivePaymentRail,
   getAvailablePaymentRails,
+  initiateDirectUpiOrder,
   resolveDisplayPrice,
+  resolveFormattedDisplayPrice,
   resolvePlatformProductId,
-  PaymentRail,
+  type PaymentRail,
+  type PendingUpiOrder,
 } from '@/services/payments';
+import { googlePlayIap, type StoreProductInfo } from '@/services/iap';
 import { hapticFeedback } from '@/utils/haptics';
 import { useThemedStyles } from '@/context/theme-context';
 
@@ -128,6 +137,15 @@ export function getBenefitBreakdown(sku?: string): BenefitBreakdown {
         validity: 'No Expiry (Valid until used)',
         extra: 'Top of feed visibility (5x)',
       };
+    case 'SUPER_SPARK_1':
+      return {
+        superLikes: '1 Super Spark (Super Like)',
+        chatAfterMatch: 'Unlimited Always (100% Free)',
+        likes: 'Standard Daily Swipes',
+        messages: 'Standard Matching',
+        validity: 'No Expiry (Valid until used)',
+        extra: 'Pin profile to top of feed • 3x match rate',
+      };
     case 'SUPER_SPARK_19':
       return {
         superLikes: '1 Super Spark',
@@ -148,7 +166,62 @@ export function getBenefitBreakdown(sku?: string): BenefitBreakdown {
         validity: '90 Days to Activate',
         extra: '10x profile views (1 hr)',
       };
+    case 'SPOTLIGHT_BOOST_79':
+      return {
+        boosts: '1 Spotlight Boost (30m)',
+        chatAfterMatch: 'Unlimited Always (100% Free)',
+        likes: 'Top-Ranked Discovery',
+        messages: 'Standard Matching',
+        superLikes: 'None',
+        validity: '30 Mins Active Spotlight',
+        extra: 'Pins your card to the top of local feed',
+      };
+    case 'REWIND_PACK_29':
+      return {
+        chatAfterMatch: 'Unlimited Always (100% Free)',
+        likes: '3 Swipe Rewinds',
+        messages: 'Undo Accidental Passes',
+        superLikes: 'None',
+        validity: 'Valid Until Used',
+        extra: 'Restore missed profiles instantly',
+      };
+    case 'LIKE_PEEK_49':
+      return {
+        chatAfterMatch: 'Unlimited Always (100% Free)',
+        likes: '1 Admirer Unblur Peek',
+        messages: 'Unlock Blurred Admirer',
+        superLikes: 'None',
+        validity: 'Valid Until Used',
+        extra: 'Reveal 1 admirer without upgrading',
+      };
+    case 'CALL_AUDIO_PACK_39':
+      return {
+        chatAfterMatch: 'Unlimited Always (100% Free)',
+        likes: '5 Masked Audio Calls',
+        messages: 'Virtual Chai Audio Pass',
+        superLikes: 'None',
+        validity: 'Never Expires',
+        extra: 'Caller pays only if partner accepts',
+      };
+    case 'CALL_VIDEO_PACK_79':
+      return {
+        chatAfterMatch: 'Unlimited Always (100% Free)',
+        likes: '3 HD Video + Audio Calls',
+        messages: 'Virtual Chai Video Pass',
+        superLikes: 'None',
+        validity: 'Never Expires',
+        extra: 'Encrypted WebRTC SFU • Billed only on accept',
+      };
     case 'CUTTING_CHAI_21':
+    case 'SUPER_SPARK_1':
+      return {
+        superLikes: '1 Super Spark (Super Like)',
+        chatAfterMatch: 'Unlimited Always (100% Free)',
+        likes: 'Standard Daily Swipes',
+        messages: 'Standard Matching',
+        validity: 'No Expiry (Valid until used)',
+        extra: 'Pin profile to top of feed • 3x match rate',
+      };
     case 'SUPER_SPARK_19':
       return {
         messages: '1 Super Spark Highlight',
@@ -185,17 +258,44 @@ export default function StoreScreen() {
   }
 
   const [catalog, setCatalog] = useState<SkuCatalogItem[]>([]);
+  const [storeProducts, setStoreProducts] = useState<Record<string, StoreProductInfo>>({});
   const [activePlan, setActivePlan] = useState<ActivePlanResponse | null>(null);
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [checkoutItem, setCheckoutItem] = useState<SkuCatalogItem | null>(null);
+  const [pendingUpiOrder, setPendingUpiOrder] = useState<PendingUpiOrder | null>(null);
+  const [utrInput, setUtrInput] = useState('');
+  const [returnedFromUpiApp, setReturnedFromUpiApp] = useState(false);
   const [processingPayment, setProcessingPayment] = useState(false);
   const [processingStatus, setProcessingStatus] = useState<string>('');
   const availableRails = getAvailablePaymentRails();
   const [selectedRail, setSelectedRail] = useState<PaymentRail>(availableRails[0]?.rail || 'SBI_DIRECT_UPI');
 
+  useEffect(() => {
+    if (!pendingUpiOrder) return;
+    let prevState = AppState.currentState;
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if ((prevState === 'background' || prevState === 'inactive') && nextState === 'active') {
+        setReturnedFromUpiApp(true);
+      }
+      prevState = nextState;
+    });
+    return () => sub.remove();
+  }, [pendingUpiOrder]);
+
   const activeRail = getActivePaymentRail(selectedRail);
+
+  const getStoreDisplayPrice = (item: SkuCatalogItem, rail?: PaymentRail) => {
+    const chosen = rail ?? availableRails[0]?.rail;
+    if (chosen === 'GOOGLE_PLAY' || chosen === 'APPLE_STOREKIT' || !chosen) {
+      const pid = resolvePlatformProductId(item);
+      if (pid && storeProducts[pid]?.displayPrice) {
+        return storeProducts[pid].displayPrice;
+      }
+    }
+    return resolveFormattedDisplayPrice(item, chosen);
+  };
 
   const loadCatalog = async () => {
     try {
@@ -205,10 +305,30 @@ export default function StoreScreen() {
       ]);
       if (items && items.length > 0) {
         setCatalog(items);
+        // Preload Google Play / Apple StoreKit localized prices in background
+        googlePlayIap
+          .preloadCatalogProducts(items)
+          .then((prods) => {
+            if (prods && Object.keys(prods).length > 0) {
+              setStoreProducts(prods);
+            }
+          })
+          .catch(() => {});
       }
       if (plan) {
         setActivePlan(plan);
       }
+
+      // Silently recover any unfinished Google Play purchases and refresh balances
+      googlePlayIap
+        .recoverAndRestorePurchases()
+        .then(async ({ restoredCount }) => {
+          if (restoredCount > 0) {
+            const updatedPlan = await api.getActivePlan().catch(() => null);
+            if (updatedPlan) setActivePlan(updatedPlan);
+          }
+        })
+        .catch(() => {});
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -233,16 +353,22 @@ export default function StoreScreen() {
     setRestoring(true);
     hapticFeedback.light();
     try {
+      const { restoredCount } = await googlePlayIap.recoverAndRestorePurchases().catch(() => ({
+        restoredCount: 0,
+        messages: [],
+      }));
       const profile = await api.getMyProfile();
+      await loadCatalog();
       setRestoring(false);
-      if (profile && profile.hasActivePass) {
+      if (restoredCount > 0 || (profile && profile.hasActivePass)) {
         hapticFeedback.success();
         Alert.alert(
           'Purchases Restored',
-          'Your active VIP membership was verified. All entitlements and benefits have been restored!',
+          restoredCount > 0
+            ? `Restored ${restoredCount} Google Play purchase(s). All entitlements and benefits are now active!`
+            : 'Your active VIP membership was verified. All entitlements and benefits have been restored!',
           [{ text: 'OK' }]
         );
-        loadCatalog();
       } else {
         hapticFeedback.medium();
         Alert.alert(
@@ -259,7 +385,10 @@ export default function StoreScreen() {
 
   const handleOpenCheckout = (item: SkuCatalogItem) => {
     hapticFeedback.light();
-    setSelectedRail(availableRails[0].rail);
+    setPendingUpiOrder(null);
+    setUtrInput('');
+    setReturnedFromUpiApp(false);
+    setSelectedRail(availableRails[0]?.rail || 'SBI_DIRECT_UPI');
     setCheckoutItem(item);
   };
 
@@ -270,10 +399,39 @@ export default function StoreScreen() {
     hapticFeedback.medium();
 
     try {
+      if (selectedRail === 'SBI_DIRECT_UPI') {
+        if (!pendingUpiOrder) {
+          const pending = await initiateDirectUpiOrder(checkoutItem, (status) => {
+            setProcessingStatus(status);
+          });
+          setPendingUpiOrder(pending);
+          setReturnedFromUpiApp(false);
+          setProcessingPayment(false);
+          setProcessingStatus('');
+          return;
+        }
+
+        const result = await confirmDirectUpiOrder(pendingUpiOrder, utrInput, (status) => {
+          setProcessingStatus(status);
+        });
+        await loadCatalog();
+        setProcessingPayment(false);
+        setPendingUpiOrder(null);
+        setUtrInput('');
+        setCheckoutItem(null);
+
+        Alert.alert(
+          '🎉 Payment Successful',
+          result.message || `Your ${checkoutItem.title} is now active!`
+        );
+        return;
+      }
+
       const result = await executePurchase(checkoutItem, selectedRail, (status) => {
         setProcessingStatus(status);
       });
 
+      await loadCatalog();
       setProcessingPayment(false);
       setCheckoutItem(null);
 
@@ -383,6 +541,26 @@ export default function StoreScreen() {
                 </View>
               </View>
 
+              <View style={{ flexDirection: 'row', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+                <View style={styles.statPill}>
+                  <Text style={styles.statPillText}>↩️ {activePlan?.rewindsBalance ?? 0} Rewinds</Text>
+                </View>
+                <View style={styles.statPill}>
+                  <Text style={styles.statPillText}>👀 {activePlan?.likePeeksBalance ?? 0} Like Peeks</Text>
+                </View>
+                <View style={styles.statPill}>
+                  <Text style={styles.statPillText}>📞 {activePlan?.audioCallCredits ?? 0} Audio Calls</Text>
+                </View>
+                <View style={styles.statPill}>
+                  <Text style={styles.statPillText}>📹 {activePlan?.videoCallCredits ?? 0} Video Calls</Text>
+                </View>
+                {activePlan?.boostActive && (
+                  <View style={[styles.statPill, { borderColor: '#F59E0B', backgroundColor: 'rgba(245, 158, 11, 0.18)' }]}>
+                    <Text style={[styles.statPillText, { color: '#FCD34D' }]}>⚡ Spotlight Active</Text>
+                  </View>
+                )}
+              </View>
+
               <View style={styles.activePlanFooterRow}>
                 <Text style={styles.activePlanExpiryText}>
                   ⏳ {activePlan?.passExpiryDate || 'No Active Pass'}
@@ -407,7 +585,7 @@ export default function StoreScreen() {
                 </View>
 
                 <View style={styles.heroPriceRow}>
-                  <Text style={styles.heroPrice}>₹{weekendPass.priceInr}</Text>
+                  <Text style={styles.heroPrice}>{getStoreDisplayPrice(weekendPass)}</Text>
                   <Text style={styles.heroDuration}>/ 3-day access (Fri - Sun)</Text>
                 </View>
 
@@ -451,7 +629,7 @@ export default function StoreScreen() {
                   activeOpacity={0.85}
                   onPress={() => handleOpenCheckout(weekendPass)}>
                   <Text style={styles.heroBuyBtnText}>
-                    Get Weekend Pass • ₹{weekendPass.priceInr} →
+                    Get Weekend Pass • {getStoreDisplayPrice(weekendPass)} →
                   </Text>
                   <Text style={styles.heroBuySubText}>
                     Instant 1-tap activation • Restores automatically
@@ -492,7 +670,7 @@ export default function StoreScreen() {
                         <Text style={styles.vipPassSubtitle}>{item.subtitle}</Text>
                       </View>
                       <View style={styles.vipPriceCol}>
-                        <Text style={styles.vipPriceText}>₹{item.priceInr}</Text>
+                        <Text style={styles.vipPriceText}>{getStoreDisplayPrice(item)}</Text>
                         {item.tag && (
                           <View style={[styles.vipPassTag, isMonthly && styles.vipPassTagGold]}>
                             <Text style={[styles.vipPassTagText, isMonthly && styles.vipPassTagTextGold]}>
@@ -548,7 +726,7 @@ export default function StoreScreen() {
                     {/* ACTION BUTTON */}
                     <View style={[styles.vipBuyBtn, isMonthly && styles.vipBuyBtnMonthly]}>
                       <Text style={styles.vipBuyBtnText}>
-                        Unlock {item.title} • ₹{item.priceInr} →
+                        Unlock {item.title} • {getStoreDisplayPrice(item)} →
                       </Text>
                     </View>
                   </TouchableOpacity>
@@ -594,7 +772,7 @@ export default function StoreScreen() {
                         ) : null}
                       </View>
 
-                      <Text style={styles.sachetPrice}>₹{item.priceInr}</Text>
+                      <Text style={styles.sachetPrice}>{getStoreDisplayPrice(item)}</Text>
                       <Text style={styles.sachetTitle} numberOfLines={2}>
                         {item.title}
                       </Text>
@@ -619,7 +797,7 @@ export default function StoreScreen() {
 
                     <View style={styles.buySachetBtn}>
                       <Text style={styles.buySachetBtnText}>
-                        Unlock • ₹{item.priceInr}
+                        Unlock • {getStoreDisplayPrice(item)}
                       </Text>
                     </View>
                   </TouchableOpacity>
@@ -664,7 +842,11 @@ export default function StoreScreen() {
           animationType="slide"
           presentationStyle="fullScreen"
           onRequestClose={() => {
-            if (!processingPayment) setCheckoutItem(null);
+            if (!processingPayment) {
+              setPendingUpiOrder(null);
+              setUtrInput('');
+              setCheckoutItem(null);
+            }
           }}>
           <SafeAreaView style={styles.fullScreenContainer}>
             {/* Top Navigation Bar */}
@@ -672,18 +854,105 @@ export default function StoreScreen() {
               <TouchableOpacity
                 style={styles.fullScreenBackBtn}
                 activeOpacity={0.8}
-                onPress={() => setCheckoutItem(null)}
+                onPress={() => {
+                  setPendingUpiOrder(null);
+                  setUtrInput('');
+                  setCheckoutItem(null);
+                }}
                 disabled={processingPayment}>
                 <Text style={styles.fullScreenBackText}>✕ Close</Text>
               </TouchableOpacity>
-              <Text style={styles.fullScreenHeaderTitle}>Plan Details & Deliverables</Text>
+              <Text style={styles.fullScreenHeaderTitle}>
+                {pendingUpiOrder ? 'Complete SBI UPI Payment' : 'Plan Details & Deliverables'}
+              </Text>
               <View style={{ width: 60 }} />
             </View>
 
             <ScrollView
               contentContainerStyle={styles.fullScreenScrollContent}
               showsVerticalScrollIndicator={false}>
-              {checkoutItem && (
+              {checkoutItem && pendingUpiOrder ? (
+                <>
+                  <View style={styles.upiPendingCard}>
+                    <View style={styles.upiPendingStatusPill}>
+                      <Text style={styles.upiPendingStatusText}>
+                        {returnedFromUpiApp
+                          ? '✓ Welcome back • Enter UTR & verify below'
+                          : '📱 Pay via UPI ID or Scan QR (No Risk Alert)'}
+                      </Text>
+                    </View>
+
+                    <Text style={styles.upiPendingAmount}>{pendingUpiOrder.formattedAmount}</Text>
+                    <Text style={styles.upiPendingPlan}>{pendingUpiOrder.title}</Text>
+                    <Text style={styles.upiPendingOrderId}>Order #{pendingUpiOrder.orderId}</Text>
+
+                    <View style={styles.upiQrWrap}>
+                      <ExpoImage
+                        source={{ uri: pendingUpiOrder.qrCodeUrl }}
+                        style={styles.upiQrImage}
+                        contentFit="contain"
+                      />
+                    </View>
+                    <Text style={styles.upiQrHint}>
+                      Scan QR (or take screenshot → Scan from Gallery in Paytm / GPay / PhonePe)
+                    </Text>
+
+                    <View style={styles.upiMerchantBox}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.upiMerchantLabel}>PAY TO UPI ID (COPY & PAY IN APP)</Text>
+                        <Text style={styles.upiMerchantName}>{pendingUpiOrder.merchantName}</Text>
+                        <Text style={styles.upiMerchantVpa}>{pendingUpiOrder.merchantVpa}</Text>
+                      </View>
+                      <TouchableOpacity
+                        style={styles.upiCopyBtn}
+                        activeOpacity={0.8}
+                        onPress={async () => {
+                          await Clipboard.setStringAsync(pendingUpiOrder.merchantVpa);
+                          hapticFeedback.light();
+                          Alert.alert(
+                            'UPI ID Copied',
+                            `Copied ${pendingUpiOrder.merchantVpa}.\n\nOpen Paytm, Google Pay, or PhonePe → Tap "Pay to UPI ID" → Paste & pay ${pendingUpiOrder.formattedAmount}.`
+                          );
+                        }}>
+                        <Text style={styles.upiCopyBtnText}>Copy UPI ID</Text>
+                      </TouchableOpacity>
+                    </View>
+
+                    <View style={styles.upiUtrSection}>
+                      <Text style={styles.upiUtrLabel}>How to complete in 15 seconds:</Text>
+                      <Text style={styles.upiUtrHint}>
+                        1. Copy UPI ID above (or scan QR) and pay {pendingUpiOrder.formattedAmount} in Paytm / GPay / PhonePe.{'\n'}
+                        2. Enter the 12-digit UPI Ref / UTR below and tap Verify & Activate.
+                      </Text>
+                    </View>
+
+                    <View style={styles.upiUtrSection}>
+                      <Text style={styles.upiUtrLabel}>12-Digit UPI Ref / UTR Number (Recommended)</Text>
+                      <TextInput
+                        style={styles.upiUtrInput}
+                        value={utrInput}
+                        onChangeText={(txt) => setUtrInput(txt.replace(/[^0-9]/g, '').slice(0, 12))}
+                        placeholder="e.g. 432819204512"
+                        placeholderTextColor="#5D6679"
+                        keyboardType="number-pad"
+                        maxLength={12}
+                        returnKeyType="done"
+                      />
+                    </View>
+
+                    <TouchableOpacity
+                      style={styles.upiChangeRailBtn}
+                      onPress={() => {
+                        setPendingUpiOrder(null);
+                        setUtrInput('');
+                        setReturnedFromUpiApp(false);
+                      }}>
+                      <Text style={styles.upiChangeRailText}>← Change payment method</Text>
+                    </TouchableOpacity>
+                  </View>
+                  <View style={{ height: 110 }} />
+                </>
+              ) : checkoutItem && (
                 <>
                   {/* Hero Presentation */}
                   <View style={styles.fullScreenHeroCard}>
@@ -710,12 +979,14 @@ export default function StoreScreen() {
 
                     <View style={styles.fullScreenPriceRow}>
                       <Text style={styles.fullScreenPrice}>
-                        ₹{resolveDisplayPrice(checkoutItem, selectedRail)}
+                        {getStoreDisplayPrice(checkoutItem, selectedRail)}
                       </Text>
                       <Text style={styles.fullScreenPriceSub}>
                         {selectedRail === 'SBI_DIRECT_UPI' || selectedRail === 'CARDS_NETBANKING' || selectedRail === 'CASHFREE_WEB'
                           ? '• Direct UPI / Card Price'
-                          : '• Store Price'}
+                          : Platform.OS === 'ios'
+                          ? '• App Store Price'
+                          : '• Google Play Price'}
                       </Text>
                     </View>
                   </View>
@@ -893,7 +1164,9 @@ export default function StoreScreen() {
                               </View>
 
                               <View style={styles.squareCardBottom}>
-                                <Text style={styles.squareCardPrice}>₹{price}</Text>
+                                <Text style={styles.squareCardPrice}>
+                                  {getStoreDisplayPrice(checkoutItem, railInfo.rail)}
+                                </Text>
                                 <View style={[styles.squareBadge, isSelected && styles.squareBadgeActive]}>
                                   <Text style={[styles.squareBadgeText, isSelected && styles.squareBadgeTextActive]}>
                                     {badgeTag}
@@ -907,11 +1180,11 @@ export default function StoreScreen() {
                     </View>
                   )}
 
-                  {availableRails.length > 1 && (
                     <Text style={styles.ucbNoticeText}>
-                      Google Play terms and buyer protections apply to purchases completed through Google Play.
+                      {Platform.OS === 'ios'
+                        ? 'Apple App Store terms and buyer protections apply to purchases completed through Apple Pay.'
+                        : 'Google Play terms and buyer protections apply to purchases completed through Google Play.'}
                     </Text>
-                  )}
 
                   <View style={styles.checkoutLegalRow}>
                     <TouchableOpacity onPress={() => Linking.openURL('https://api.blunderr.in/terms').catch(() => Linking.openURL('https://blunderr.in/terms').catch(() => {}))}>
@@ -949,15 +1222,17 @@ export default function StoreScreen() {
                       activeOpacity={0.85}
                       onPress={handleConfirmPurchase}>
                       <Text style={styles.fixedPayBtnText}>
-                        {selectedRail === 'SBI_DIRECT_UPI'
-                          ? `Pay ₹${resolveDisplayPrice(checkoutItem, 'SBI_DIRECT_UPI')} via SBI 1-Tap UPI →`
+                        {pendingUpiOrder
+                          ? `✓ I Have Paid ${pendingUpiOrder.formattedAmount} • Verify & Activate →`
+                          : selectedRail === 'SBI_DIRECT_UPI'
+                          ? `Pay ${getStoreDisplayPrice(checkoutItem, 'SBI_DIRECT_UPI')} via SBI 1-Tap UPI →`
                           : selectedRail === 'CARDS_NETBANKING'
-                          ? `Pay ₹${resolveDisplayPrice(checkoutItem, 'CARDS_NETBANKING')} via Card / NetBanking →`
+                          ? `Pay ${getStoreDisplayPrice(checkoutItem, 'CARDS_NETBANKING')} via Card / NetBanking →`
                           : selectedRail === 'CASHFREE_WEB'
-                          ? `Pay ₹${resolveDisplayPrice(checkoutItem, 'CASHFREE_WEB')} via Direct UPI →`
+                          ? `Pay ${getStoreDisplayPrice(checkoutItem, 'CASHFREE_WEB')} via Direct UPI →`
                           : Platform.OS === 'ios'
-                          ? `Pay ₹${resolveDisplayPrice(checkoutItem, 'APPLE_STOREKIT')} with Apple →`
-                          : `Pay ₹${resolveDisplayPrice(checkoutItem, 'GOOGLE_PLAY')} with Google Play →`}
+                          ? `Pay ${getStoreDisplayPrice(checkoutItem, 'APPLE_STOREKIT')} with Apple →`
+                          : `Pay ${getStoreDisplayPrice(checkoutItem, 'GOOGLE_PLAY')} with Google Play →`}
                       </Text>
                     </TouchableOpacity>
                     <Text style={styles.fixedSecurityNotice}>
@@ -2142,5 +2417,152 @@ const baseStyles = StyleSheet.create({
     color: '#10B981',
     fontSize: 9,
     fontWeight: '800',
+  },
+  upiPendingCard: {
+    backgroundColor: '#131622',
+    borderWidth: 1,
+    borderColor: '#2A3045',
+    borderRadius: 20,
+    padding: 18,
+    alignItems: 'center',
+  },
+  upiPendingStatusPill: {
+    backgroundColor: 'rgba(16, 185, 129, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(16, 185, 129, 0.35)',
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    marginBottom: 12,
+  },
+  upiPendingStatusText: {
+    color: '#34D399',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  upiPendingAmount: {
+    color: '#ffffff',
+    fontSize: 34,
+    fontWeight: '900',
+  },
+  upiPendingPlan: {
+    color: '#E5E7EB',
+    fontSize: 15,
+    fontWeight: '700',
+    marginTop: 2,
+  },
+  upiPendingOrderId: {
+    color: '#8E94A5',
+    fontSize: 11,
+    marginTop: 4,
+    marginBottom: 14,
+  },
+  upiQrWrap: {
+    backgroundColor: '#ffffff',
+    padding: 10,
+    borderRadius: 16,
+    marginBottom: 8,
+  },
+  upiQrImage: {
+    width: 170,
+    height: 170,
+  },
+  upiQrHint: {
+    color: '#9CA3AF',
+    fontSize: 12,
+    marginBottom: 14,
+  },
+  upiMerchantBox: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#1A1E2E',
+    borderWidth: 1,
+    borderColor: '#2E354B',
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 12,
+  },
+  upiMerchantLabel: {
+    color: '#8E94A5',
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.4,
+  },
+  upiMerchantName: {
+    color: '#ffffff',
+    fontSize: 13,
+    fontWeight: '700',
+    marginTop: 2,
+  },
+  upiMerchantVpa: {
+    color: '#34D399',
+    fontSize: 12,
+    fontWeight: '600',
+    marginTop: 1,
+  },
+  upiCopyBtn: {
+    backgroundColor: 'rgba(255, 56, 92, 0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 56, 92, 0.45)',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  upiCopyBtnText: {
+    color: '#FF5A79',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  upiReopenBtn: {
+    width: '100%',
+    backgroundColor: 'rgba(16, 185, 129, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(16, 185, 129, 0.45)',
+    borderRadius: 12,
+    paddingVertical: 12,
+    alignItems: 'center',
+    marginBottom: 14,
+  },
+  upiReopenBtnText: {
+    color: '#34D399',
+    fontSize: 14,
+    fontWeight: '800',
+  },
+  upiUtrSection: {
+    width: '100%',
+    marginBottom: 12,
+  },
+  upiUtrLabel: {
+    color: '#D1D5DB',
+    fontSize: 12,
+    fontWeight: '700',
+    marginBottom: 6,
+  },
+  upiUtrInput: {
+    width: '100%',
+    backgroundColor: '#0E111A',
+    borderWidth: 1,
+    borderColor: '#2E354B',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    color: '#ffffff',
+    fontSize: 15,
+    fontWeight: '700',
+    letterSpacing: 1.2,
+  },
+  upiUtrHint: {
+    color: '#8E94A5',
+    fontSize: 11,
+    marginTop: 5,
+  },
+  upiChangeRailBtn: {
+    paddingVertical: 6,
+  },
+  upiChangeRailText: {
+    color: '#9CA3AF',
+    fontSize: 12,
+    fontWeight: '600',
   },
 });

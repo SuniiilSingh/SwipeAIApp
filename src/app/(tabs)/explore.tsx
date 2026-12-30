@@ -15,7 +15,9 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Image as ExpoImage } from 'expo-image';
-import { api } from '@/services/api';
+import { useRouter } from 'expo-router';
+import { useAudioPlayer } from 'expo-audio';
+import { api, normalizeImageUrl } from '@/services/api';
 import { MicroCircle, UserAstrology, UserProfile } from '@/types';
 import KundaliChartDiamond from '@/components/kundali-chart-diamond';
 import MicroCommunityModal from '@/components/micro-community-modal';
@@ -161,6 +163,7 @@ const LUXURY_BORDER_THEMES: Record<LuxuryThemeKey, LuxuryBorderConfig> = {
 };
 
 export default function ExploreScreen() {
+  const router = useRouter();
   const styles = useThemedStyles(baseStyles);
   const [circles, setCircles] = useState<MicroCircle[]>([]);
   const [loadingCircles, setLoadingCircles] = useState(false);
@@ -191,10 +194,86 @@ export default function ExploreScreen() {
   const [cardQuote, setCardQuote] = useState<string>('');
   const [card3DVerifiedText, setCard3DVerifiedText] = useState<string>('✓ 100% 3D BIOMETRIC VERIFIED');
 
+  // Blind Voice Speed-Dating (Audio-First Reveal)
+  const [voiceDeck, setVoiceDeck] = useState<Array<{
+    userId: string;
+    maskedName: string;
+    city: string;
+    microCircle?: string;
+    voicePromptUrl: string;
+    voicePromptDuration: number;
+    voicePromptText: string;
+    blurredPhotoUrl?: string;
+    isVerified: boolean;
+    compatibilityScore: number;
+  }>>([]);
+  const [loadingVoiceDeck, setLoadingVoiceDeck] = useState(false);
+  const [voiceIdx, setVoiceIdx] = useState(0);
+  const [isVoicePlaying, setIsVoicePlaying] = useState(false);
+  const [voiceRevealState, setVoiceRevealState] = useState<{
+    name?: string | null;
+    photo?: string | null;
+    matchId?: string;
+  } | null>(null);
+
+  const currentVoiceCard = voiceDeck[voiceIdx] || null;
+  const voicePlayer = useAudioPlayer(
+    currentVoiceCard?.voicePromptUrl ? normalizeImageUrl(currentVoiceCard.voicePromptUrl) : null
+  );
+
   useEffect(() => {
     loadCircles();
     loadUserCosmicData();
+    loadVoiceSpeedDate();
   }, []);
+
+  const loadVoiceSpeedDate = async () => {
+    setLoadingVoiceDeck(true);
+    try {
+      const list = await api.getVoiceSpeedDateCandidates();
+      setVoiceDeck(list || []);
+      setVoiceIdx(0);
+      setVoiceRevealState(null);
+      setIsVoicePlaying(false);
+    } finally {
+      setLoadingVoiceDeck(false);
+    }
+  };
+
+  const handleToggleVoicePlay = () => {
+    if (!currentVoiceCard?.voicePromptUrl) return;
+    hapticFeedback.light();
+    if (isVoicePlaying) {
+      try { voicePlayer.pause(); } catch {}
+      setIsVoicePlaying(false);
+    } else {
+      try {
+        voicePlayer.seekTo(0);
+        voicePlayer.play();
+        setIsVoicePlaying(true);
+      } catch {
+        setIsVoicePlaying(false);
+      }
+    }
+  };
+
+  const handleRespondVoiceCard = async (actionType: 'LIKE' | 'PASS') => {
+    if (!currentVoiceCard) return;
+    try { voicePlayer.pause(); } catch {}
+    setIsVoicePlaying(false);
+    hapticFeedback.medium();
+    const res = await api.respondVoiceSpeedDate(currentVoiceCard.userId, actionType);
+    if (actionType === 'LIKE' && res.isMatch) {
+      setVoiceRevealState({
+        name: res.revealedName || currentVoiceCard.maskedName,
+        photo: res.revealedPhoto || currentVoiceCard.blurredPhotoUrl,
+        matchId: res.matchId,
+      });
+      return;
+    }
+    setVoiceRevealState(null);
+    setVoiceIdx((prev) => prev + 1);
+  };
 
   const loadCircles = async (city?: string) => {
     setLoadingCircles(true);
@@ -530,6 +609,114 @@ export default function ExploreScreen() {
         <View style={styles.header}>
           <Text style={styles.title}>Micro-Circles & Meme DNA</Text>
           <Text style={styles.subtitle}>Hyper-local lifestyle tribes & Indian meme compatibility</Text>
+        </View>
+
+        {/* SECTION 0: Blind Voice Speed-Dating (Audio-First Reveal) */}
+        <View style={styles.voiceDeckCard}>
+          <View style={styles.cardTitleRow}>
+            <Text style={styles.sectionHeading}>🎙️ Blind Voice Speed-Dating</Text>
+            <View style={[styles.pillBadge, { backgroundColor: 'rgba(139, 92, 246, 0.2)', borderColor: '#8B5CF6' }]}>
+              <Text style={[styles.pillText, { color: '#DDD6FE' }]}>
+                {voiceDeck.length > 0 && voiceIdx < voiceDeck.length
+                  ? `${voiceIdx + 1}/${voiceDeck.length}`
+                  : 'Audio First'}
+              </Text>
+            </View>
+          </View>
+          <Text style={styles.sectionDesc}>
+            Listen before you look. Faces stay blurred until you both Spark each other&apos;s voice!
+          </Text>
+
+          {loadingVoiceDeck ? (
+            <View style={{ paddingVertical: 26, alignItems: 'center' }}>
+              <ActivityIndicator color="#FF385C" />
+            </View>
+          ) : currentVoiceCard ? (
+            <View style={styles.voiceInnerBox}>
+              <View style={styles.voiceProfileRow}>
+                <View style={styles.voiceBlurredWrap}>
+                  {currentVoiceCard.blurredPhotoUrl ? (
+                    <ExpoImage
+                      source={resolveImageSource(normalizeImageUrl(voiceRevealState?.photo || currentVoiceCard.blurredPhotoUrl), MODEL_ASSETS.defaultAvatar)}
+                      style={styles.voiceBlurredImg}
+                      contentFit="cover"
+                      blurRadius={voiceRevealState ? 0 : 28}
+                    />
+                  ) : (
+                    <View style={[styles.voiceBlurredImg, { backgroundColor: '#1E2334', alignItems: 'center', justifyContent: 'center' }]}>
+                      <Text style={{ fontSize: 28 }}>🎧</Text>
+                    </View>
+                  )}
+                  <View style={styles.voiceMaskTag}>
+                    <Text style={styles.voiceMaskTagText}>{voiceRevealState ? 'REVEALED ✨' : 'BLURRED 🔒'}</Text>
+                  </View>
+                </View>
+
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.voiceName}>
+                    {voiceRevealState?.name || currentVoiceCard.maskedName}
+                    {currentVoiceCard.isVerified ? '  ✓' : ''}
+                  </Text>
+                  <Text style={styles.voiceMeta}>
+                    📍 {currentVoiceCard.city}{currentVoiceCard.microCircle ? ` • ${currentVoiceCard.microCircle}` : ''}
+                  </Text>
+                  <Text style={styles.voiceCompat}>✨ {currentVoiceCard.compatibilityScore}% Voice Vibe Match</Text>
+                </View>
+              </View>
+
+              <Text style={styles.voicePromptText}>&ldquo;{currentVoiceCard.voicePromptText}&rdquo;</Text>
+
+              <TouchableOpacity style={styles.voicePlayBtn} onPress={handleToggleVoicePlay} activeOpacity={0.85}>
+                <Text style={styles.voicePlayIcon}>{isVoicePlaying ? '⏸️' : '▶️'}</Text>
+                <Text style={styles.voicePlayLabel}>
+                  {isVoicePlaying ? 'Playing Voice Intro...' : `Play ${currentVoiceCard.voicePromptDuration}s Voice Intro`}
+                </Text>
+              </TouchableOpacity>
+
+              {voiceRevealState ? (
+                <View style={styles.voiceRevealBox}>
+                  <Text style={styles.voiceRevealTitle}>🎉 Mutual Voice Spark! Portrait Unlocked</Text>
+                  <View style={styles.memeActionRow}>
+                    {voiceRevealState.matchId && (
+                      <TouchableOpacity
+                        style={styles.memeLikeBtn}
+                        onPress={() => router.push(`/chat/${voiceRevealState.matchId}`)}>
+                        <Text style={styles.memeBtnText}>💬 Start Chatting</Text>
+                      </TouchableOpacity>
+                    )}
+                    <TouchableOpacity
+                      style={styles.memePassBtn}
+                      onPress={() => {
+                        setVoiceRevealState(null);
+                        setVoiceIdx((prev) => prev + 1);
+                      }}>
+                      <Text style={styles.memeBtnText}>Next Voice →</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ) : (
+                <View style={styles.memeActionRow}>
+                  <TouchableOpacity style={styles.memePassBtn} onPress={() => handleRespondVoiceCard('PASS')}>
+                    <Text style={styles.memeBtnText}>✕ Skip</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={styles.memeLikeBtn} onPress={() => handleRespondVoiceCard('LIKE')}>
+                    <Text style={styles.memeBtnText}>❤️ Spark Voice</Text>
+                  </TouchableOpacity>
+                </View>
+              )}
+            </View>
+          ) : (
+            <View style={styles.memeSuccessBox}>
+              <Text style={styles.memeSuccessEmoji}>🎧</Text>
+              <Text style={styles.memeSuccessTitle}>All Blind Voice Intros Heard!</Text>
+              <Text style={styles.memeSuccessSub}>
+                Record your own Voice Prompt in Profile Studio so matches can hear your vibe too.
+              </Text>
+              <TouchableOpacity style={styles.retryBtn} onPress={loadVoiceSpeedDate}>
+                <Text style={styles.retryBtnText}>Refresh Voice Queue ↻</Text>
+              </TouchableOpacity>
+            </View>
+          )}
         </View>
 
         {/* SECTION 1: Daily Meme DNA Mini-Game */}
@@ -2478,5 +2665,110 @@ const baseStyles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 8,
     fontWeight: '700',
+  },
+  voiceDeckCard: {
+    backgroundColor: '#131624',
+    borderRadius: 20,
+    padding: 16,
+    marginBottom: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(139, 92, 246, 0.35)',
+  },
+  voiceInnerBox: {
+    backgroundColor: '#0D0F1A',
+    borderRadius: 16,
+    padding: 14,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.08)',
+  },
+  voiceProfileRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+  },
+  voiceBlurredWrap: {
+    width: 72,
+    height: 72,
+    borderRadius: 36,
+    overflow: 'hidden',
+    position: 'relative',
+    borderWidth: 2,
+    borderColor: '#8B5CF6',
+  },
+  voiceBlurredImg: {
+    width: '100%',
+    height: '100%',
+  },
+  voiceMaskTag: {
+    position: 'absolute',
+    bottom: 0,
+    left: 0,
+    right: 0,
+    backgroundColor: 'rgba(0,0,0,0.68)',
+    paddingVertical: 2,
+    alignItems: 'center',
+  },
+  voiceMaskTagText: {
+    color: '#F8FAFC',
+    fontSize: 8,
+    fontWeight: '800',
+  },
+  voiceName: {
+    color: '#FFFFFF',
+    fontSize: 18,
+    fontWeight: '800',
+  },
+  voiceMeta: {
+    color: '#9CA3AF',
+    fontSize: 12,
+    marginTop: 2,
+  },
+  voiceCompat: {
+    color: '#C4B5FD',
+    fontSize: 12,
+    fontWeight: '700',
+    marginTop: 4,
+  },
+  voicePromptText: {
+    color: '#E2E8F0',
+    fontSize: 13.5,
+    fontStyle: 'italic',
+    marginTop: 12,
+    lineHeight: 19,
+  },
+  voicePlayBtn: {
+    marginTop: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    backgroundColor: 'rgba(139, 92, 246, 0.22)',
+    borderWidth: 1,
+    borderColor: '#8B5CF6',
+    borderRadius: 12,
+    paddingVertical: 11,
+  },
+  voicePlayIcon: {
+    fontSize: 16,
+  },
+  voicePlayLabel: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  voiceRevealBox: {
+    marginTop: 12,
+    backgroundColor: 'rgba(16, 185, 129, 0.14)',
+    borderRadius: 12,
+    padding: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(16, 185, 129, 0.4)',
+  },
+  voiceRevealTitle: {
+    color: '#34D399',
+    fontSize: 13,
+    fontWeight: '800',
+    textAlign: 'center',
+    marginBottom: 8,
   },
 });

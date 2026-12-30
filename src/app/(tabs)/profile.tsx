@@ -8,12 +8,14 @@ import {
   Modal,
   Platform,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
   TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import * as Clipboard from 'expo-clipboard';
 import { Image } from 'expo-image';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
@@ -185,6 +187,52 @@ export default function ProfileScreen() {
     }
   }, [profile?.photosVerificationJson]);
 
+  const [referralInfo, setReferralInfo] = useState<{
+    referralCode: string;
+    verifiedReferralCount: number;
+    referralRewardClaimed: boolean;
+    faceVerified: boolean;
+    rewardDescription: string;
+  } | null>(null);
+  const [referralCodeInput, setReferralCodeInput] = useState('');
+  const [applyingReferral, setApplyingReferral] = useState(false);
+
+  // Work / Alumni Domain Verification state
+  const [domainEmailInput, setDomainEmailInput] = useState('');
+  const [domainOtpInput, setDomainOtpInput] = useState('');
+  const [domainOtpSent, setDomainOtpSent] = useState(false);
+  const [domainPreviewOrg, setDomainPreviewOrg] = useState<{ orgName?: string; orgType?: string } | null>(null);
+  const [domainBusy, setDomainBusy] = useState(false);
+
+  // Friend Vouch state
+  const [vouchData, setVouchData] = useState<{
+    vouchToken: string;
+    shareUrl: string;
+    vouches: import('@/types').FriendVouch[];
+  } | null>(null);
+
+  const getSlotVerifyBadge = (slotIdx: number) => {
+    const entry = verificationMap[slotIdx];
+    const status = entry?.status;
+    if (!status) return null;
+    switch (status) {
+      case 'MATCHED':
+        return { pill: '✓', bg: 'rgba(16, 185, 129, 0.92)', color: '#FFFFFF', label: 'Biometric Match ✓', desc: 'Photo matches your verified 3D selfie.' };
+      case 'INVARIANT_MATCH':
+        return { pill: '✓ ID', bg: 'rgba(16, 185, 129, 0.92)', color: '#FFFFFF', label: 'Age/Pose Match ✓', desc: 'Verified facial bone-structure match.' };
+      case 'GROUP_MATCHED':
+        return { pill: '👥', bg: 'rgba(59, 130, 246, 0.92)', color: '#FFFFFF', label: 'Group Verified 👥', desc: 'Your verified face was matched in this group photo.' };
+      case 'LIFESTYLE':
+        return { pill: '🌄', bg: 'rgba(139, 92, 246, 0.92)', color: '#FFFFFF', label: 'Lifestyle Vibe 🌄', desc: 'Scenic / lifestyle photo slot.' };
+      case 'NO_FACE_IN_PRIMARY':
+        return { pill: '⚠️', bg: 'rgba(245, 158, 11, 0.95)', color: '#111827', label: 'Slot #1 Needs Solo Face ⚠️', desc: 'Primary slot #1 should clearly show your face.' };
+      case 'MISMATCH':
+        return { pill: '✕', bg: 'rgba(239, 68, 68, 0.95)', color: '#FFFFFF', label: 'Face Mismatch ⚠️', desc: 'Does not match your 3D selfie. Swap this photo to boost trust.' };
+      default:
+        return null;
+    }
+  };
+
   // Picker Modals state
   const [showDobPickerModal, setShowDobPickerModal] = useState(false);
   const [pickerDay, setPickerDay] = useState(15);
@@ -253,6 +301,7 @@ export default function ProfileScreen() {
   const [shieldHideMutuals, setShieldHideMutuals] = useState(true);
   const [shieldedContactsCount, setShieldedContactsCount] = useState(0);
   const [isSavingShield, setIsSavingShield] = useState(false);
+  const [discreetPhotoBlur, setDiscreetPhotoBlur] = useState(false);
 
   // 6 Dedicated Modular Card Modals
   const [showPersonalDetailsModal, setShowPersonalDetailsModal] = useState(false);
@@ -307,10 +356,12 @@ export default function ProfileScreen() {
   const loadProfile = async () => {
     setLoading(true);
     try {
-      const [p, desire, blocked] = await Promise.all([
+      const [p, desire, blocked, refSummary, vouchSummary] = await Promise.all([
         api.getMyProfile(),
         api.getDesireProfile().catch(() => null),
         api.getBlockedAndReportedUsers().catch(() => []),
+        api.getReferralSummary().catch(() => null),
+        api.getMyVouches().catch(() => null),
       ]);
       setProfile(p);
       if (desire) {
@@ -318,6 +369,12 @@ export default function ProfileScreen() {
       }
       if (Array.isArray(blocked)) {
         setBlockedCount(blocked.length);
+      }
+      if (refSummary) {
+        setReferralInfo(refSummary);
+      }
+      if (vouchSummary) {
+        setVouchData(vouchSummary);
       }
       populateFormStates(p);
 
@@ -362,6 +419,9 @@ export default function ProfileScreen() {
     }
     setSetupHeight(p.height ? String(p.height) : '');
     setSetupLocation(p.location || p.city || '');
+    if (p.isDiscreetMode !== undefined) {
+      setDiscreetPhotoBlur(p.isDiscreetMode);
+    }
     const userCircles: string[] = Array.isArray(p.microCircles) && p.microCircles.length > 0
       ? p.microCircles
       : (p.microCircle ? [p.microCircle] : []);
@@ -955,10 +1015,12 @@ export default function ProfileScreen() {
 
   const handleUploadCustomMeme = async () => {
     try {
-      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!permission.granted) {
-        Alert.alert('Permission Denied', 'Camera roll access is needed to pick a meme.');
-        return;
+      if (Platform.OS !== 'android') {
+        const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        if (!permission.granted) {
+          Alert.alert('Permission Denied', 'Camera roll access is needed to pick a meme.');
+          return;
+        }
       }
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images'],
@@ -1076,10 +1138,12 @@ export default function ProfileScreen() {
 
   const handlePickPhoto = async (slotIdx: number, setter: (url: string) => void) => {
     try {
-      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!permission.granted) {
-        Alert.alert('Permission Denied', 'Camera roll access is needed to pick photos.');
-        return;
+      if (Platform.OS !== 'android') {
+        const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        if (!permission.granted) {
+          Alert.alert('Permission Denied', 'Camera roll access is needed to pick photos.');
+          return;
+        }
       }
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images'],
@@ -1700,6 +1764,162 @@ export default function ProfileScreen() {
                   <Text style={styles.nudgeChipText}>🎨 +Interests (5%)</Text>
                 </TouchableOpacity>
               )}
+            </View>
+
+            {/* Work / Alumni Domain Verification Card */}
+            <View style={styles.domainVerifyCard}>
+              <View style={styles.referralHeaderRow}>
+                <Text style={styles.referralTitle}>🏢 Work / Alumni Verified Badge</Text>
+                {profile?.verifiedOrgName ? (
+                  <View style={styles.domainVerifiedBadge}>
+                    <Text style={styles.domainVerifiedBadgeText}>
+                      {profile.verifiedOrgType === 'ALUMNI' ? '🎓 ALUMNI ✓' : '✓ VERIFIED'}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+              <Text style={styles.referralSub}>
+                Verify your official company or college email via OTP to unlock a status badge. Your exact email is never shown.
+              </Text>
+              {profile?.verifiedOrgName ? (
+                <View style={styles.domainActiveBox}>
+                  <Text style={styles.domainActiveTitle}>
+                    {profile.verifiedOrgType === 'ALUMNI'
+                      ? `🎓 Verified ${profile.verifiedOrgName} Alumni`
+                      : `🏢 Verified @ ${profile.verifiedOrgName}`}
+                  </Text>
+                  <TouchableOpacity
+                    style={styles.domainUnlinkBtn}
+                    onPress={async () => {
+                      await api.clearDomainBadge();
+                      loadProfile();
+                    }}>
+                    <Text style={styles.domainUnlinkBtnText}>Unlink</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : (
+                <View style={{ marginTop: 10, gap: 8 }}>
+                  <View style={styles.referralApplyRow}>
+                    <TextInput
+                      style={styles.referralInput}
+                      value={domainEmailInput}
+                      onChangeText={setDomainEmailInput}
+                      placeholder="name@company.com or @iitb.ac.in"
+                      placeholderTextColor="#6B7082"
+                      autoCapitalize="none"
+                      keyboardType="email-address"
+                    />
+                    <TouchableOpacity
+                      style={[styles.domainOtpSendBtn, domainBusy && { opacity: 0.6 }]}
+                      disabled={domainBusy}
+                      onPress={async () => {
+                        if (!domainEmailInput.trim()) return;
+                        setDomainBusy(true);
+                        const res = await api.sendDomainBadgeOtp(domainEmailInput.trim());
+                        setDomainBusy(false);
+                        if (res.success) {
+                          setDomainOtpSent(true);
+                          setDomainPreviewOrg({ orgName: res.orgName, orgType: res.orgType });
+                          Alert.alert('OTP Sent 📧', res.message || 'Check your work/college inbox for the 6-digit code.');
+                        } else {
+                          Alert.alert('Could Not Send OTP', res.message || 'Please enter a valid work or university email.');
+                        }
+                      }}>
+                      <Text style={styles.referralShareBtnText}>{domainBusy ? '...' : 'Send OTP'}</Text>
+                    </TouchableOpacity>
+                  </View>
+                  {domainOtpSent && (
+                    <View style={styles.referralApplyRow}>
+                      <TextInput
+                        style={styles.referralInput}
+                        value={domainOtpInput}
+                        onChangeText={setDomainOtpInput}
+                        placeholder={`Enter 6-digit OTP for ${domainPreviewOrg?.orgName || 'badge'}`}
+                        placeholderTextColor="#6B7082"
+                        keyboardType="number-pad"
+                        maxLength={6}
+                      />
+                      <TouchableOpacity
+                        style={[styles.referralApplyBtn, { backgroundColor: '#10B981' }, domainBusy && { opacity: 0.6 }]}
+                        disabled={domainBusy}
+                        onPress={async () => {
+                          setDomainBusy(true);
+                          const res = await api.verifyDomainBadgeOtp(domainEmailInput.trim(), domainOtpInput.trim());
+                          setDomainBusy(false);
+                          Alert.alert(res.success ? 'Badge Unlocked 🎉' : 'Verification Failed', res.message || '');
+                          if (res.success) {
+                            setDomainOtpSent(false);
+                            setDomainOtpInput('');
+                            setDomainEmailInput('');
+                            loadProfile();
+                          }
+                        }}>
+                        <Text style={[styles.referralApplyBtnText, { color: '#FFFFFF' }]}>Verify</Text>
+                      </TouchableOpacity>
+                    </View>
+                  )}
+                </View>
+              )}
+            </View>
+
+            {/* Friend Vouch / Wingman Testimonial Card */}
+            <View style={styles.vouchProfileCard}>
+              <View style={styles.referralHeaderRow}>
+                <Text style={styles.referralTitle}>💬 Friend Wingman Vouches</Text>
+                <View style={styles.referralCountBadge}>
+                  <Text style={styles.referralCountText}>
+                    {(vouchData?.vouches || profile?.friendVouches || []).length} Live
+                  </Text>
+                </View>
+              </View>
+              <Text style={styles.referralSub}>
+                Ask a close friend or flatmate to drop a 1-line vouch on your dating profile — opens in any mobile browser!
+              </Text>
+              <View style={styles.referralCodeBox}>
+                <Text style={[styles.referralCodeValue, { fontSize: 12, letterSpacing: 0.2, flex: 1 }]} numberOfLines={1}>
+                  {vouchData?.shareUrl || (profile?.vouchToken ? `https://blunderr.in/vouch/${profile.vouchToken}` : 'Generating link...')}
+                </Text>
+                <View style={styles.referralBtnsRow}>
+                  <TouchableOpacity
+                    style={styles.referralCopyBtn}
+                    onPress={async () => {
+                      const url = vouchData?.shareUrl || (profile?.vouchToken ? `https://blunderr.in/vouch/${profile.vouchToken}` : '');
+                      if (!url) return;
+                      await Clipboard.setStringAsync(url);
+                      hapticFeedback.light();
+                      Alert.alert('Copied', 'Vouch link copied! Send it to a friend on WhatsApp.');
+                    }}>
+                    <Text style={styles.referralCopyBtnText}>Copy</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.referralShareBtn}
+                    onPress={() => {
+                      const url = vouchData?.shareUrl || (profile?.vouchToken ? `https://blunderr.in/vouch/${profile.vouchToken}` : '');
+                      if (!url) return;
+                      Share.share({
+                        message: `Be my BlunderR wingman for 15 seconds 😄 Drop a quick 1-line vouch on my profile here (no app needed): ${url}`,
+                      }).catch(() => {});
+                    }}>
+                    <Text style={styles.referralShareBtnText}>Ask Friend ↗</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+              {(vouchData?.vouches || profile?.friendVouches || []).map((v) => (
+                <View key={v.id} style={styles.myVouchRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.myVouchAuthor}>{v.authorName} ({v.relationshipTag}) • {v.vouchTag}</Text>
+                    <Text style={styles.myVouchQuote}>&ldquo;{v.quote}&rdquo;</Text>
+                  </View>
+                  <TouchableOpacity
+                    style={styles.myVouchDeleteBtn}
+                    onPress={async () => {
+                      const ok = await api.deleteMyVouch(v.id);
+                      if (ok) loadProfile();
+                    }}>
+                    <Text style={{ color: '#FCA5A5', fontSize: 11, fontWeight: '800' }}>✕</Text>
+                  </TouchableOpacity>
+                </View>
+              ))}
             </View>
           </TouchableOpacity>
         ) : (
@@ -2346,6 +2566,238 @@ export default function ProfileScreen() {
               </TouchableOpacity>
             </View>
 
+            {/* Verified Referral Rewards Card */}
+            <View style={styles.referralCard}>
+              <View style={styles.referralHeaderRow}>
+                <Text style={styles.referralTitle}>🎁 Invite Friends & Earn VIP + Boosts</Text>
+                <View style={styles.referralCountBadge}>
+                  <Text style={styles.referralCountText}>
+                    {referralInfo?.verifiedReferralCount ?? profile?.verifiedReferralCount ?? 0} Verified
+                  </Text>
+                </View>
+              </View>
+              <Text style={styles.referralSub}>
+                Both you & your friend get +3 Days VIP Plus & +1 Spotlight Boost once they pass 3D Selfie verification.
+              </Text>
+              <View style={styles.referralCodeBox}>
+                <Text style={styles.referralCodeValue}>
+                  {referralInfo?.referralCode || profile?.referralCode || 'BLD---'}
+                </Text>
+                <View style={styles.referralBtnsRow}>
+                  <TouchableOpacity
+                    style={styles.referralCopyBtn}
+                    onPress={async () => {
+                      const code = referralInfo?.referralCode || profile?.referralCode;
+                      if (!code) return;
+                      await Clipboard.setStringAsync(code);
+                      hapticFeedback.light();
+                      Alert.alert('Copied', `Referral code ${code} copied to clipboard.`);
+                    }}>
+                    <Text style={styles.referralCopyBtnText}>Copy</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.referralShareBtn}
+                    onPress={() => {
+                      const code = referralInfo?.referralCode || profile?.referralCode || '';
+                      Share.share({
+                        message: `Join me on Blunderr — India's 100% 3D Selfie Verified dating app! Use code ${code} and complete verification for +3 Days VIP Plus & +1 Spotlight Boost: https://blunderr.in`,
+                      }).catch(() => {});
+                    }}>
+                    <Text style={styles.referralShareBtnText}>Share ↗</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+              {!(referralInfo?.referralRewardClaimed || profile?.referralRewardClaimed) && (
+                <View style={styles.referralApplyRow}>
+                  <TextInput
+                    style={styles.referralInput}
+                    value={referralCodeInput}
+                    onChangeText={setReferralCodeInput}
+                    placeholder="Enter friend's code (e.g. BLD...)"
+                    placeholderTextColor="#6B7082"
+                    autoCapitalize="characters"
+                    maxLength={16}
+                  />
+                  <TouchableOpacity
+                    style={[styles.referralApplyBtn, applyingReferral && { opacity: 0.6 }]}
+                    disabled={applyingReferral}
+                    onPress={async () => {
+                      const trimmed = referralCodeInput.trim().toUpperCase();
+                      if (!trimmed) {
+                        Alert.alert('Enter Code', 'Please enter your friend’s referral code.');
+                        return;
+                      }
+                      setApplyingReferral(true);
+                      const res = await api.applyReferralCode(trimmed);
+                      setApplyingReferral(false);
+                      Alert.alert(res.success ? 'Referral Applied 🎉' : 'Could Not Apply', res.message);
+                      if (res.success) {
+                        setReferralCodeInput('');
+                        loadProfile();
+                      }
+                    }}>
+                    <Text style={styles.referralApplyBtnText}>{applyingReferral ? '...' : 'Apply'}</Text>
+                  </TouchableOpacity>
+                </View>
+              )}
+            </View>
+
+            {/* Work / Alumni Domain Verification Card */}
+            <View style={styles.domainVerifyCard}>
+              <View style={styles.referralHeaderRow}>
+                <Text style={styles.referralTitle}>🏢 Work / Alumni Verified Badge</Text>
+                {profile?.verifiedOrgName ? (
+                  <View style={styles.domainVerifiedBadge}>
+                    <Text style={styles.domainVerifiedBadgeText}>
+                      {profile.verifiedOrgType === 'ALUMNI' ? '🎓 ALUMNI ✓' : '✓ VERIFIED'}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+              <Text style={styles.referralSub}>
+                Verify your official company or college email via OTP to unlock a status badge. Your exact email is never shown.
+              </Text>
+              {profile?.verifiedOrgName ? (
+                <View style={styles.domainActiveBox}>
+                  <Text style={styles.domainActiveTitle}>
+                    {profile.verifiedOrgType === 'ALUMNI'
+                      ? `🎓 Verified ${profile.verifiedOrgName} Alumni`
+                      : `🏢 Verified @ ${profile.verifiedOrgName}`}
+                  </Text>
+                  <TouchableOpacity
+                    style={styles.domainUnlinkBtn}
+                    onPress={async () => {
+                      await api.clearDomainBadge();
+                      loadProfile();
+                    }}>
+                    <Text style={styles.domainUnlinkBtnText}>Unlink</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : (
+                <View style={{ marginTop: 10, gap: 8 }}>
+                  <View style={styles.referralApplyRow}>
+                    <TextInput
+                      style={styles.referralInput}
+                      value={domainEmailInput}
+                      onChangeText={setDomainEmailInput}
+                      placeholder="name@company.com or @iitb.ac.in"
+                      placeholderTextColor="#6B7082"
+                      autoCapitalize="none"
+                      keyboardType="email-address"
+                    />
+                    <TouchableOpacity
+                      style={[styles.domainOtpSendBtn, domainBusy && { opacity: 0.6 }]}
+                      disabled={domainBusy}
+                      onPress={async () => {
+                        if (!domainEmailInput.trim()) return;
+                        setDomainBusy(true);
+                        const res = await api.sendDomainBadgeOtp(domainEmailInput.trim());
+                        setDomainBusy(false);
+                        if (res.success) {
+                          setDomainOtpSent(true);
+                          setDomainPreviewOrg({ orgName: res.orgName, orgType: res.orgType });
+                          Alert.alert('OTP Sent 📧', res.message || 'Check your work/college inbox for the 6-digit code.');
+                        } else {
+                          Alert.alert('Could Not Send OTP', res.message || 'Please enter a valid work or university email.');
+                        }
+                      }}>
+                      <Text style={styles.referralShareBtnText}>{domainBusy ? '...' : 'Send OTP'}</Text>
+                    </TouchableOpacity>
+                  </View>
+                  {domainOtpSent && (
+                    <View style={styles.referralApplyRow}>
+                      <TextInput
+                        style={styles.referralInput}
+                        value={domainOtpInput}
+                        onChangeText={setDomainOtpInput}
+                        placeholder={`Enter 6-digit OTP for ${domainPreviewOrg?.orgName || 'badge'}`}
+                        placeholderTextColor="#6B7082"
+                        keyboardType="number-pad"
+                        maxLength={6}
+                      />
+                      <TouchableOpacity
+                        style={[styles.referralApplyBtn, { backgroundColor: '#10B981' }, domainBusy && { opacity: 0.6 }]}
+                        disabled={domainBusy}
+                        onPress={async () => {
+                          setDomainBusy(true);
+                          const res = await api.verifyDomainBadgeOtp(domainEmailInput.trim(), domainOtpInput.trim());
+                          setDomainBusy(false);
+                          Alert.alert(res.success ? 'Badge Unlocked 🎉' : 'Verification Failed', res.message || '');
+                          if (res.success) {
+                            setDomainOtpSent(false);
+                            setDomainOtpInput('');
+                            setDomainEmailInput('');
+                            loadProfile();
+                          }
+                        }}>
+                        <Text style={[styles.referralApplyBtnText, { color: '#FFFFFF' }]}>Verify</Text>
+                      </TouchableOpacity>
+                    </View>
+                  )}
+                </View>
+              )}
+            </View>
+
+            {/* Friend Vouch / Wingman Testimonial Card */}
+            <View style={styles.vouchProfileCard}>
+              <View style={styles.referralHeaderRow}>
+                <Text style={styles.referralTitle}>💬 Friend Wingman Vouches</Text>
+                <View style={styles.referralCountBadge}>
+                  <Text style={styles.referralCountText}>
+                    {(vouchData?.vouches || profile?.friendVouches || []).length} Live
+                  </Text>
+                </View>
+              </View>
+              <Text style={styles.referralSub}>
+                Ask a close friend or flatmate to drop a 1-line vouch on your dating profile — opens in any mobile browser!
+              </Text>
+              <View style={styles.referralCodeBox}>
+                <Text style={[styles.referralCodeValue, { fontSize: 12, letterSpacing: 0.2, flex: 1 }]} numberOfLines={1}>
+                  {vouchData?.shareUrl || (profile?.vouchToken ? `https://blunderr.in/vouch/${profile.vouchToken}` : 'Generating link...')}
+                </Text>
+                <View style={styles.referralBtnsRow}>
+                  <TouchableOpacity
+                    style={styles.referralCopyBtn}
+                    onPress={async () => {
+                      const url = vouchData?.shareUrl || (profile?.vouchToken ? `https://blunderr.in/vouch/${profile.vouchToken}` : '');
+                      if (!url) return;
+                      await Clipboard.setStringAsync(url);
+                      hapticFeedback.light();
+                      Alert.alert('Copied', 'Vouch link copied! Send it to a friend on WhatsApp.');
+                    }}>
+                    <Text style={styles.referralCopyBtnText}>Copy</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.referralShareBtn}
+                    onPress={() => {
+                      const url = vouchData?.shareUrl || (profile?.vouchToken ? `https://blunderr.in/vouch/${profile.vouchToken}` : '');
+                      if (!url) return;
+                      Share.share({
+                        message: `Be my BlunderR wingman for 15 seconds 😄 Drop a quick 1-line vouch on my profile here (no app needed): ${url}`,
+                      }).catch(() => {});
+                    }}>
+                    <Text style={styles.referralShareBtnText}>Ask Friend ↗</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+              {(vouchData?.vouches || profile?.friendVouches || []).map((v) => (
+                <View key={v.id} style={styles.myVouchRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.myVouchAuthor}>{v.authorName} ({v.relationshipTag}) • {v.vouchTag}</Text>
+                    <Text style={styles.myVouchQuote}>&ldquo;{v.quote}&rdquo;</Text>
+                  </View>
+                  <TouchableOpacity
+                    style={styles.myVouchDeleteBtn}
+                    onPress={async () => {
+                      const ok = await api.deleteMyVouch(v.id);
+                      if (ok) loadProfile();
+                    }}>
+                    <Text style={{ color: '#FCA5A5', fontSize: 11, fontWeight: '800' }}>✕</Text>
+                  </TouchableOpacity>
+                </View>
+              ))}
+            </View>
+
             {/* Log Out */}
             <TouchableOpacity
               style={styles.logoutBtn}
@@ -2547,6 +2999,7 @@ export default function ProfileScreen() {
                     ].map((slot, idx) => {
                       const clean = normalizeImageUrl(slot.uri);
                       const has = Boolean(clean && clean.trim() !== '');
+                      const slotBadge = has ? getSlotVerifyBadge(slot.slotIdx) : null;
                       return (
                         <TouchableOpacity
                           key={idx}
@@ -2556,19 +3009,50 @@ export default function ProfileScreen() {
                           ]}
                           activeOpacity={0.8}
                           onPress={() => setEditActivePhotoIdx(idx)}>
-                          {has ? (
-                            <Image source={{ uri: clean }} style={styles.studioStoryboardImg} contentFit="cover" />
-                          ) : (
-                            <View style={styles.studioStoryboardEmpty}>
-                              <Text style={{ fontSize: 14 }}>{slot.icon}</Text>
-                              <Text style={{ fontSize: 8, color: '#8E94A5' }}>+</Text>
-                            </View>
-                          )}
+                          <View style={{ width: '100%', position: 'relative' }}>
+                            {has ? (
+                              <Image source={{ uri: clean }} style={styles.studioStoryboardImg} contentFit="cover" />
+                            ) : (
+                              <View style={styles.studioStoryboardEmpty}>
+                                <Text style={{ fontSize: 14 }}>{slot.icon}</Text>
+                                <Text style={{ fontSize: 8, color: '#8E94A5' }}>+</Text>
+                              </View>
+                            )}
+                            {slotBadge && (
+                              <View style={[styles.slotVerifyPill, { backgroundColor: slotBadge.bg }]}>
+                                <Text style={[styles.slotVerifyPillText, { color: slotBadge.color }]}>{slotBadge.pill}</Text>
+                              </View>
+                            )}
+                          </View>
                           <Text style={styles.studioStoryboardSlotLabel}>{slot.label}</Text>
                         </TouchableOpacity>
                       );
                     })}
                   </View>
+                  {(() => {
+                    const activeBadge = getSlotVerifyBadge(editActivePhotoIdx + 1);
+                    if (!activeBadge) return null;
+                    const isMismatch = verificationMap[editActivePhotoIdx + 1]?.status === 'MISMATCH'
+                      || verificationMap[editActivePhotoIdx + 1]?.status === 'NO_FACE_IN_PRIMARY';
+                    return (
+                      <View style={[styles.slotVerifyBanner, isMismatch && styles.slotVerifyBannerWarn]}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.slotVerifyBannerTitle}>Slot #{editActivePhotoIdx + 1}: {activeBadge.label}</Text>
+                          <Text style={styles.slotVerifyBannerSub}>{activeBadge.desc}</Text>
+                        </View>
+                        {isMismatch && (
+                          <TouchableOpacity
+                            style={styles.slotVerifySwapBtn}
+                            onPress={() => {
+                              const setters = [setSetupPhoto1, setSetupPhoto2, setSetupPhoto3, setSetupPhoto4, setSetupPhoto5, setSetupPhoto6];
+                              handlePickPhoto(editActivePhotoIdx + 1, setters[editActivePhotoIdx]);
+                            }}>
+                            <Text style={styles.slotVerifySwapBtnText}>Swap Photo</Text>
+                          </TouchableOpacity>
+                        )}
+                      </View>
+                    );
+                  })()}
                 </View>
 
                 {/* Biometric Selfie Upload Slot */}
@@ -3451,6 +3935,24 @@ export default function ProfileScreen() {
                     <Text style={styles.shieldOptionSub}>Isolates dating profile from social graph</Text>
                   </View>
                 </TouchableOpacity>
+
+                {/* 4. Discreet Photo Blur (Privacy Mask) */}
+                <TouchableOpacity
+                  style={[styles.checkboxRow, { marginTop: 14 }]}
+                  onPress={() => {
+                    hapticFeedback.light();
+                    setDiscreetPhotoBlur(!discreetPhotoBlur);
+                  }}>
+                  <View style={[styles.checkboxBox, discreetPhotoBlur && styles.checkboxActive]}>
+                    {discreetPhotoBlur && <Text style={styles.checkboxTick}>✓</Text>}
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.shieldOptionTitle}>Discreet Photo Blur (Incognito Mask)</Text>
+                    <Text style={styles.shieldOptionSub}>
+                      Frosts your photos during discovery; unlocks only upon mutual spark.
+                    </Text>
+                  </View>
+                </TouchableOpacity>
               </ScrollView>
 
               {/* Save & Close Buttons */}
@@ -3462,9 +3964,11 @@ export default function ProfileScreen() {
                   if (shieldCorpDomain.trim()) {
                     await api.setCorporateDomain(shieldCorpDomain.trim()).catch(() => {});
                   }
+                  await api.updateMyProfile({ isDiscreetMode: discreetPhotoBlur }).catch(() => {});
+                  setProfile((prev) => (prev ? { ...prev, isDiscreetMode: discreetPhotoBlur } : prev));
                   setShowAutoShieldModal(false);
                   hapticFeedback.success();
-                  Alert.alert('Auto-Shield Saved 🛡️', 'Your privacy and block rules are now active.');
+                  Alert.alert('Auto-Shield Saved 🛡️', 'Your privacy and discreet mask settings are now active.');
                 }}>
                 <Text style={styles.modalConfirmBtnText}>Save Privacy Settings ✓</Text>
               </TouchableOpacity>
@@ -8562,5 +9066,258 @@ const baseStyles = StyleSheet.create({
     color: '#FCD34D',
     fontSize: 10,
     fontWeight: '800',
+  },
+  slotVerifyPill: {
+    position: 'absolute',
+    top: 3,
+    right: 3,
+    paddingHorizontal: 4,
+    paddingVertical: 1,
+    borderRadius: 6,
+  },
+  slotVerifyPillText: {
+    fontSize: 8,
+    fontWeight: '900',
+  },
+  slotVerifyBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: 'rgba(16, 185, 129, 0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(16, 185, 129, 0.35)',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    marginTop: 8,
+  },
+  slotVerifyBannerWarn: {
+    backgroundColor: 'rgba(239, 68, 68, 0.14)',
+    borderColor: 'rgba(239, 68, 68, 0.45)',
+  },
+  slotVerifyBannerTitle: {
+    color: '#F8FAFC',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  slotVerifyBannerSub: {
+    color: '#CBD5E1',
+    fontSize: 11,
+    marginTop: 2,
+  },
+  slotVerifySwapBtn: {
+    backgroundColor: '#EF4444',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  slotVerifySwapBtnText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  referralCard: {
+    backgroundColor: '#131624',
+    borderRadius: 18,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(245, 158, 11, 0.28)',
+    marginBottom: 14,
+  },
+  referralHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  referralTitle: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '800',
+    flex: 1,
+  },
+  referralCountBadge: {
+    backgroundColor: 'rgba(16, 185, 129, 0.18)',
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(16, 185, 129, 0.4)',
+  },
+  referralCountText: {
+    color: '#34D399',
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  referralSub: {
+    color: '#9CA3AF',
+    fontSize: 12,
+    lineHeight: 17,
+    marginTop: 6,
+  },
+  referralCodeBox: {
+    marginTop: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#0B0D17',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.1)',
+  },
+  referralCodeValue: {
+    color: '#FCD34D',
+    fontSize: 16,
+    fontWeight: '900',
+    letterSpacing: 1.4,
+  },
+  referralBtnsRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  referralCopyBtn: {
+    backgroundColor: 'rgba(255,255,255,0.1)',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  referralCopyBtnText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  referralShareBtn: {
+    backgroundColor: '#FF385C',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  referralShareBtnText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  referralApplyRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 10,
+  },
+  referralInput: {
+    flex: 1,
+    backgroundColor: '#0B0D17',
+    color: '#FFFFFF',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.12)',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  referralApplyBtn: {
+    backgroundColor: '#F59E0B',
+    paddingHorizontal: 16,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  referralApplyBtnText: {
+    color: '#111827',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  domainVerifyCard: {
+    backgroundColor: '#131624',
+    borderRadius: 18,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(59, 130, 246, 0.35)',
+    marginBottom: 14,
+  },
+  domainVerifiedBadge: {
+    backgroundColor: 'rgba(59, 130, 246, 0.22)',
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(96, 165, 250, 0.45)',
+  },
+  domainVerifiedBadgeText: {
+    color: '#93C5FD',
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  domainActiveBox: {
+    marginTop: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#0B0D17',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(96, 165, 250, 0.3)',
+  },
+  domainActiveTitle: {
+    color: '#BFDBFE',
+    fontSize: 13.5,
+    fontWeight: '800',
+    flex: 1,
+  },
+  domainUnlinkBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+    backgroundColor: 'rgba(239, 68, 68, 0.16)',
+  },
+  domainUnlinkBtnText: {
+    color: '#FCA5A5',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  domainOtpSendBtn: {
+    backgroundColor: '#2563EB',
+    paddingHorizontal: 14,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  vouchProfileCard: {
+    backgroundColor: '#131624',
+    borderRadius: 18,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(16, 185, 129, 0.3)',
+    marginBottom: 14,
+  },
+  myVouchRow: {
+    marginTop: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#0B0D17',
+    borderRadius: 12,
+    padding: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.08)',
+  },
+  myVouchAuthor: {
+    color: '#6EE7B7',
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  myVouchQuote: {
+    color: '#E2E8F0',
+    fontSize: 12.5,
+    marginTop: 3,
+    fontStyle: 'italic',
+  },
+  myVouchDeleteBtn: {
+    padding: 6,
+    borderRadius: 8,
+    backgroundColor: 'rgba(239, 68, 68, 0.14)',
   },
 });

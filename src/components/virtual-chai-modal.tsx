@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Animated,
   Dimensions,
-  Image,
   Modal,
   Platform,
   StyleSheet,
@@ -10,7 +9,15 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Image as ExpoImage } from 'expo-image';
 import { CameraType, CameraView, useCameraPermissions } from 'expo-camera';
+import {
+  useAudioPlayer,
+  useAudioRecorder,
+  RecordingPresets,
+  requestRecordingPermissionsAsync,
+} from 'expo-audio';
+import VirtualChaiStage from '@/components/virtual-chai-stage';
 import { VirtualChaiSession } from '@/types';
 import { playIncomingRingtone, stopIncomingRingtone } from '@/services/sound-service';
 import { hapticFeedback } from '@/utils/haptics';
@@ -27,6 +34,8 @@ interface VirtualChaiModalProps {
   recipientPhoto?: string;
   initialVideo?: boolean;
   callStatus?: CallStatus;
+  incomingVoiceClip?: { audioUrl: string; durationSec?: number; ts: number } | null;
+  onSendVoiceClip?: (localUri: string, durationSec?: number) => Promise<boolean>;
   onAccept?: () => void;
   onDecline?: () => void;
   onEndCall: () => void;
@@ -39,6 +48,8 @@ export default function VirtualChaiModal({
   recipientPhoto,
   initialVideo = false,
   callStatus = 'CONNECTED',
+  incomingVoiceClip,
+  onSendVoiceClip,
   onAccept,
   onDecline,
   onEndCall,
@@ -48,6 +59,13 @@ export default function VirtualChaiModal({
   const [isSpeaker, setIsSpeaker] = useState(true);
   const [cameraFacing, setCameraFacing] = useState<CameraType>('front');
   const [callDuration, setCallDuration] = useState(0);
+  const [isRecordingClip, setIsRecordingClip] = useState(false);
+  const [isSendingClip, setIsSendingClip] = useState(false);
+  const [voiceBridgeNote, setVoiceBridgeNote] = useState<string>('Tap "Talk" below to send live Voice Chai');
+  const clipStartRef = useRef<number>(0);
+
+  const audioRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  const incomingPlayer = useAudioPlayer(incomingVoiceClip?.audioUrl || null);
   const [permission, requestPermission] = useCameraPermissions();
 
   // Animation values
@@ -169,6 +187,60 @@ export default function VirtualChaiModal({
   const isDeclined = callStatus === 'DECLINED';
   const isConnected = callStatus === 'CONNECTED';
 
+  useEffect(() => {
+    if (!visible || !isConnected || !incomingVoiceClip?.audioUrl) return;
+    setVoiceBridgeNote(`🎧 Playing ${recipientName}'s Voice Chai...`);
+    try {
+      incomingPlayer.seekTo(0);
+      incomingPlayer.play();
+    } catch (e) {}
+    const t = setTimeout(() => {
+      setVoiceBridgeNote('Tap "Talk" to reply with live Voice Chai');
+    }, Math.max(2500, ((incomingVoiceClip.durationSec || 5) + 1) * 1000));
+    return () => clearTimeout(t);
+  }, [incomingVoiceClip?.ts, visible, isConnected]);
+
+  const handleToggleTalkClip = async () => {
+    if (!isConnected || isSendingClip) return;
+    if (!isRecordingClip) {
+      const perm = await requestRecordingPermissionsAsync();
+      if (!perm.granted) {
+        setVoiceBridgeNote('Microphone permission required for Voice Chai');
+        return;
+      }
+      try {
+        hapticFeedback.light();
+        await audioRecorder.prepareToRecordAsync();
+        audioRecorder.record();
+        clipStartRef.current = Date.now();
+        setIsRecordingClip(true);
+        setVoiceBridgeNote('🔴 Recording Voice Chai... Tap again to send');
+      } catch (e) {
+        setVoiceBridgeNote('Could not start mic recording');
+      }
+      return;
+    }
+
+    try {
+      setIsRecordingClip(false);
+      setIsSendingClip(true);
+      setVoiceBridgeNote('📤 Sending live Voice Chai...');
+      await audioRecorder.stop();
+      const uri = audioRecorder.uri;
+      const dur = Math.max(1, Math.round((Date.now() - clipStartRef.current) / 1000));
+      if (uri && onSendVoiceClip) {
+        const sent = await onSendVoiceClip(uri, dur);
+        setVoiceBridgeNote(sent ? `✅ Sent ${dur}s Voice Chai` : '⚠️ Failed to send Voice Chai');
+      } else {
+        setVoiceBridgeNote('No audio captured');
+      }
+    } catch (e) {
+      setVoiceBridgeNote('⚠️ Error sending Voice Chai');
+    } finally {
+      setIsSendingClip(false);
+    }
+  };
+
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="fullScreen" onRequestClose={onEndCall}>
       <View style={styles.container}>
@@ -206,13 +278,40 @@ export default function VirtualChaiModal({
 
         {/* Center Calling Body */}
         <View style={styles.callBody}>
-          {isVideo && (permission?.granted || Platform.OS === 'web') && isConnected ? (
+          {isConnected && session?.serverUrl && session?.participantToken && !session?.isSimulated && Platform.OS !== 'web' ? (
+            <VirtualChaiStage
+              serverUrl={session.serverUrl}
+              token={session.participantToken}
+              connect={true}
+              isVideo={isVideo}
+              isMuted={isMuted}
+              isSpeaker={isSpeaker}
+              onDisconnected={onEndCall}
+              fallbackOverlay={
+                <View style={styles.audioStage}>
+                  <Animated.View style={[styles.haloRingOuter, { transform: [{ scale: pulseAnim }] }]} />
+                  <View style={styles.haloRingInner} />
+                  <View style={styles.avatarCircle}>
+                    {recipientPhoto ? (
+                      <ExpoImage source={{ uri: recipientPhoto }} style={styles.avatarImage} contentFit="cover" transition={200} />
+                    ) : (
+                      <Text style={styles.avatarInitial}>{recipientName[0]?.toUpperCase() || 'M'}</Text>
+                    )}
+                  </View>
+                  <Text style={styles.recipientTitle}>{recipientName}</Text>
+                  <Text style={styles.maskedSubtitle}>
+                    {isVideo ? '📹 Live HD Video Virtual Chai • Encrypted' : '☕ Live Audio Virtual Chai • Encrypted'}
+                  </Text>
+                </View>
+              }
+            />
+          ) : isVideo && (permission?.granted || Platform.OS === 'web') && isConnected ? (
             // VIDEO CALL VIEW (Single camera view to prevent Android Camera2 hardware collisions)
             <View style={styles.videoStage}>
               {/* Main Remote Video Container */}
               <View style={styles.remoteVideoBox}>
                 {recipientPhoto ? (
-                  <Image source={{ uri: recipientPhoto }} style={styles.remotePhoto} resizeMode="cover" />
+                  <ExpoImage source={{ uri: recipientPhoto }} style={styles.remotePhoto} contentFit="cover" transition={200} />
                 ) : (
                   <View style={styles.remotePlaceholder}>
                     <Text style={styles.remoteInitial}>{recipientName[0]?.toUpperCase() || 'M'}</Text>
@@ -243,7 +342,7 @@ export default function VirtualChaiModal({
               {/* Masked Avatar */}
               <View style={styles.avatarCircle}>
                 {recipientPhoto ? (
-                  <Image source={{ uri: recipientPhoto }} style={styles.avatarImage} resizeMode="cover" />
+                  <ExpoImage source={{ uri: recipientPhoto }} style={styles.avatarImage} contentFit="cover" transition={200} />
                 ) : (
                   <Text style={styles.avatarInitial}>{recipientName[0]?.toUpperCase() || 'M'}</Text>
                 )}
@@ -275,7 +374,7 @@ export default function VirtualChaiModal({
               {/* Security Pill */}
               <View style={styles.serverInfoPill}>
                 <Text style={styles.serverInfoText}>
-                  Zero Number Exchange • Room: {session?.roomName || 'Connecting SFU...'}
+                  {isConnected ? voiceBridgeNote : `Zero Number Exchange • Room: ${session?.roomName || 'Connecting SFU...'}`}
                 </Text>
               </View>
             </View>
@@ -352,6 +451,17 @@ export default function VirtualChaiModal({
                 onPress={() => setIsSpeaker((prev) => !prev)}>
                 <Text style={styles.actionIcon}>{isSpeaker ? '🔊' : '🔈'}</Text>
                 <Text style={styles.actionLabel}>{isSpeaker ? 'Speaker' : 'Earpiece'}</Text>
+              </TouchableOpacity>
+
+              {/* Live Push-to-Talk Voice Chai Clip */}
+              <TouchableOpacity
+                style={[styles.actionBtn, isRecordingClip && styles.actionBtnActive]}
+                onPress={handleToggleTalkClip}
+                disabled={isSendingClip}>
+                <Text style={styles.actionIcon}>{isRecordingClip ? '⏹️' : '🗣️'}</Text>
+                <Text style={[styles.actionLabel, isRecordingClip && { color: '#FF385C' }]}>
+                  {isSendingClip ? 'Sending' : isRecordingClip ? 'Send' : 'Talk'}
+                </Text>
               </TouchableOpacity>
 
               {/* End Call Button */}

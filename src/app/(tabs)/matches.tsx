@@ -4,7 +4,6 @@ import {
   Alert,
   Animated,
   FlatList,
-  Image,
   Modal,
   Platform,
   RefreshControl,
@@ -44,6 +43,9 @@ export default function MatchesScreen() {
   matchesCountRef.current = matches.length;
   const [likesReceived, setLikesReceived] = useState<CandidateCard[]>([]);
   const [selectedLikeCandidate, setSelectedLikeCandidate] = useState<CandidateCard | null>(null);
+  const [pendingPeekCandidate, setPendingPeekCandidate] = useState<CandidateCard | null>(null);
+  const [unlockedAdmirerIds, setUnlockedAdmirerIds] = useState<string[]>([]);
+  const [peekingAdmirer, setPeekingAdmirer] = useState(false);
   const [showLikeRevealGateModal, setShowLikeRevealGateModal] = useState(false);
   const [isEngagementEligible, setIsEngagementEligible] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -236,6 +238,56 @@ export default function MatchesScreen() {
     return msg;
   };
 
+  const getTurnBadgeInfo = (item: MatchItem) => {
+    if (isDatePlannedMatch(item)) {
+      return null;
+    }
+    if (item.status === 'EXPIRED' || item.remainingHours <= 0) {
+      return {
+        label: '⏳ Expired • Action Needed',
+        isYourTurn: false,
+        isUrgent: true,
+        color: '#F87171',
+        bg: 'rgba(239, 68, 68, 0.15)',
+      };
+    }
+    if (item.status === 'PENDING_ICEBREAKER' && !item.icebreakerQuiz?.hasAnswered) {
+      return {
+        label: '👉 Your Turn to Play Quiz',
+        isYourTurn: true,
+        isUrgent: true,
+        color: '#F43F5E',
+        bg: 'rgba(244, 63, 94, 0.15)',
+      };
+    }
+    if (item.messagesCount > 0 && item.lastMessageSenderId) {
+      if (item.lastMessageSenderId === item.otherUserId) {
+        return {
+          label: '👉 Your Turn to Reply',
+          isYourTurn: true,
+          isUrgent: item.remainingHours <= 18,
+          color: '#F43F5E',
+          bg: 'rgba(244, 63, 94, 0.18)',
+        };
+      } else {
+        return {
+          label: `Waiting for ${item.otherUserName.split(' ')[0]}`,
+          isYourTurn: false,
+          isUrgent: false,
+          color: '#9CA3AF',
+          bg: 'rgba(156, 163, 175, 0.12)',
+        };
+      }
+    }
+    return {
+      label: '👉 Your Turn to Say Hi',
+      isYourTurn: true,
+      isUrgent: false,
+      color: '#F59E0B',
+      bg: 'rgba(245, 158, 11, 0.15)',
+    };
+  };
+
   // Instant refresh on tab focus so matches appear immediately without pull-to-refresh
   // Always land with 'ALL' filter selected
   useFocusEffect(
@@ -372,6 +424,7 @@ export default function MatchesScreen() {
 
   const renderMatchItem = ({ item }: { item: MatchItem }) => {
     const isPending = item.status === 'PENDING_ICEBREAKER' && !item.icebreakerQuiz?.hasAnswered && !item.icebreakerQuiz?.isCompleted;
+    const turnBadge = getTurnBadgeInfo(item);
 
     return (
       <TouchableOpacity
@@ -442,6 +495,12 @@ export default function MatchesScreen() {
               <Text style={styles.goldBadgeDotText}>🛡️</Text>
             </View>
           )}
+
+          {turnBadge?.isYourTurn && (
+            <View style={styles.yourTurnAvatarDot}>
+              <Text style={styles.yourTurnAvatarDotText}>!</Text>
+            </View>
+          )}
         </TouchableOpacity>
 
         <View style={styles.matchInfo}>
@@ -483,6 +542,16 @@ export default function MatchesScreen() {
               </View>
             )}
           </View>
+
+          {/* Turn Indicator Tag */}
+          {turnBadge && (
+            <View style={[styles.turnBadgeRow, { backgroundColor: turnBadge.bg }]}>
+              {turnBadge.isYourTurn && <Text style={styles.turnBadgeDot}>●</Text>}
+              <Text style={[styles.turnBadgeText, { color: turnBadge.color }]}>
+                {turnBadge.label}
+              </Text>
+            </View>
+          )}
 
           {isPending ? (
             <View style={styles.quizUnlockRow}>
@@ -540,7 +609,11 @@ export default function MatchesScreen() {
               const myPhotos = userProfile?.photos || [];
               const hasFivePhotos = myPhotos.length >= 5 || Boolean(userProfile?.photo5);
               // Strict drop-off prevention: Only lock/blur admirers after user is engaged (>20 swipes Day 1, >5 swipes Day 2+)
-              const isLocked = !hasFivePhotos && isEngagementEligible;
+              const isLocked =
+                !hasFivePhotos &&
+                isEngagementEligible &&
+                !userProfile?.hasActivePass &&
+                !unlockedAdmirerIds.includes(item.userId);
 
               return (
                 <TouchableOpacity
@@ -549,6 +622,7 @@ export default function MatchesScreen() {
                   activeOpacity={0.85}
                   onPress={() => {
                     if (isLocked) {
+                      setPendingPeekCandidate(item);
                       setShowLikeRevealGateModal(true);
                     } else {
                       setSelectedLikeCandidate(item);
@@ -869,14 +943,48 @@ export default function MatchesScreen() {
               <Text style={styles.revealGatePerkItem}>🔥 Boosts your profile visibility by 2.4x</Text>
               <Text style={styles.revealGatePerkItem}>🛡️ Keeps BlunderR 100% verified & genuine</Text>
             </View>
+            {(userProfile?.likePeeksBalance ?? 0) > 0 && pendingPeekCandidate && (
+              <TouchableOpacity
+                style={[styles.revealGateActionBtn, { backgroundColor: '#8B5CF6', marginBottom: 8 }]}
+                activeOpacity={0.85}
+                disabled={peekingAdmirer}
+                onPress={async () => {
+                  setPeekingAdmirer(true);
+                  const res = await api.peekIncomingLike(pendingPeekCandidate.userId);
+                  setPeekingAdmirer(false);
+                  if (res.success) {
+                    const target = res.revealedCandidate || pendingPeekCandidate;
+                    setUnlockedAdmirerIds((prev) => [...new Set([...prev, target.userId])]);
+                    setUserProfile((prev) =>
+                      prev ? { ...prev, likePeeksBalance: res.likePeeksBalance ?? Math.max(0, (prev.likePeeksBalance || 1) - 1) } : prev
+                    );
+                    setShowLikeRevealGateModal(false);
+                    setSelectedLikeCandidate(target);
+                  } else {
+                    Alert.alert('Peek Failed', res.message || 'Could not unlock admirer.');
+                  }
+                }}>
+                <Text style={styles.revealGateActionBtnText}>
+                  {peekingAdmirer ? 'Unlocking...' : `👀 Use 1 Like Peek (${userProfile?.likePeeksBalance} left)`}
+                </Text>
+              </TouchableOpacity>
+            )}
             <TouchableOpacity
               style={styles.revealGateActionBtn}
               activeOpacity={0.85}
               onPress={() => {
                 setShowLikeRevealGateModal(false);
-                router.push('/(tabs)/profile?edit=true' as any);
+                if (FEATURE_FLAGS.ENABLE_STORE && (userProfile?.likePeeksBalance ?? 0) <= 0) {
+                  router.push('/(tabs)/store' as any);
+                } else {
+                  router.push('/(tabs)/profile?edit=true' as any);
+                }
               }}>
-              <Text style={styles.revealGateActionBtnText}>📸 Add 2 Photos & Reveal Admirer →</Text>
+              <Text style={styles.revealGateActionBtnText}>
+                {(userProfile?.likePeeksBalance ?? 0) > 0
+                  ? '📸 Add 2 Photos & Reveal All →'
+                  : '👀 Grab Like Peek (₹49) or Add Photos →'}
+              </Text>
             </TouchableOpacity>
             <TouchableOpacity
               style={styles.revealGateCancelBtn}
@@ -1349,6 +1457,44 @@ const baseStyles = StyleSheet.create({
     color: '#F87171',
     fontWeight: '700',
     fontSize: 12,
+  },
+  turnBadgeRow: {
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 7,
+    paddingVertical: 2.5,
+    borderRadius: 6,
+    marginTop: 4,
+    marginBottom: 2,
+    gap: 4,
+  },
+  turnBadgeDot: {
+    color: '#F43F5E',
+    fontSize: 7,
+  },
+  turnBadgeText: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.2,
+  },
+  yourTurnAvatarDot: {
+    position: 'absolute',
+    bottom: -2,
+    right: -2,
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: '#F43F5E',
+    borderWidth: 2,
+    borderColor: '#0D0F17',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  yourTurnAvatarDotText: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontWeight: '900',
   },
   chevronBox: {
     marginLeft: 8,

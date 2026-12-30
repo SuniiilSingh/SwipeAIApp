@@ -50,16 +50,22 @@ export default function LivenessRetakeModal({
         ? `Prompted from ${referrer}. 3D verification is required to unlock mutual matching and chat.`
         : 'BlunderR requires 100% authentic 3D presence to eliminate catfishes. Snap a quick 3-second selfie to unlock mutual matching & chat.');
 
-  const handleCameraSuccess = async (score: number, centerPhotoUri?: string) => {
+  const handleCameraSuccess = async (
+    _score: number,
+    _centerPhotoUri?: string,
+    centerPhotoBase64?: string,
+    verifiedSelfieUrl?: string
+  ) => {
     setShowCameraScanner(false);
     onClose();
 
-    // Mark single global flag as resolved
     livenessRecovery.markResolved();
     hapticFeedback.success();
 
-    if (centerPhotoUri) {
-      api.submitSelfieAsync(centerPhotoUri).catch(() => {});
+    if (!verifiedSelfieUrl && centerPhotoBase64 && centerPhotoBase64.length > 200) {
+      api.submitSelfieAsync(`data:image/jpeg;base64,${centerPhotoBase64}`).catch(() => {});
+    } else {
+      api.getMyProfile().catch(() => {});
     }
 
     if (onSuccess) {
@@ -68,7 +74,7 @@ export default function LivenessRetakeModal({
 
     Alert.alert(
       '🎉 3D Liveness Verified!',
-      'Awesome! Your authentic 3D biometric presence is confirmed and your Verified Shield is now active.',
+      'Your live 3D presence is confirmed. Matching your profile photos now.',
       [{ text: 'Great! ✨' }]
     );
   };

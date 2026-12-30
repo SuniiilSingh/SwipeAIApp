@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -7,12 +7,12 @@ import {
   AppStateStatus,
   BackHandler,
   Dimensions,
-  Image,
   Keyboard,
   KeyboardAvoidingView,
   LayoutAnimation,
   Linking,
   Modal,
+  NativeModules,
   PanResponder,
   Platform,
   Pressable,
@@ -26,6 +26,7 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
+import { Image as ExpoImage } from 'expo-image';
 
 if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
   UIManager.setLayoutAnimationEnabledExperimental(true);
@@ -38,10 +39,14 @@ import { api } from '@/services/api';
 import { phoneAuthService } from '@/services/phoneAuthService';
 import { DatingIntent } from '@/types';
 import LivenessCameraModal from '@/components/liveness-camera-modal';
+import { FirebaseRecaptchaModal, FirebaseRecaptchaModalRef } from '@/components/firebase-recaptcha-modal';
 import { FEATURE_FLAGS } from '@/config/features';
 import { BlunderRWordmark } from '@/components/blunderr-wordmark';
 import { hapticFeedback } from '@/utils/haptics';
+import { isValidEmail } from '@/utils/validation';
 import { ForwardArrowIcon } from '@/components/chat-icons';
+import { GoogleAccountModal } from '@/components/google-account-modal';
+import { LinkPhoneModal } from '@/components/link-phone-modal';
 import { livenessRecovery } from '@/services/liveness-recovery';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
@@ -88,20 +93,6 @@ const TEASER_PROFILES = [
   },
 ];
 
-const handleDirectDownload = (url: string) => {
-  if (Platform.OS === 'web' && typeof document !== 'undefined') {
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = '';
-    a.target = '_self';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-  } else {
-    Linking.openURL(url).catch(() => {});
-  }
-};
-
 export default function AuthScreen() {
   const router = useRouter();
 
@@ -122,7 +113,7 @@ export default function AuthScreen() {
   const [isWhatsAppDetected, setIsWhatsAppDetected] = useState<boolean | null>(
     FEATURE_FLAGS.ENABLE_WHATSAPP_AUTH ? null : false
   );
-  const [isCheckingWhatsApp, setIsCheckingWhatsApp] = useState(FEATURE_FLAGS.ENABLE_WHATSAPP_AUTH);
+  const [isCheckingWhatsApp, setIsCheckingWhatsApp] = useState<boolean>(FEATURE_FLAGS.ENABLE_WHATSAPP_AUTH);
 
   // OTP Auto-Detect State & Privacy Consent
   const [otpSent, setOtpSent] = useState(false);
@@ -130,6 +121,19 @@ export default function AuthScreen() {
   const [isAutoDetectingOtp, setIsAutoDetectingOtp] = useState(false);
   const [autoDetectedSuccess, setAutoDetectedSuccess] = useState(false);
   const [otpFeedbackMsg, setOtpFeedbackMsg] = useState<string | null>(null);
+
+  // Google & Email Auth State
+  const [showGoogleModal, setShowGoogleModal] = useState(false);
+  const [initialGoogleAccount, setInitialGoogleAccount] = useState<{ email: string; displayName?: string } | null>(null);
+  const [googleLoading, setGoogleLoading] = useState(false);
+  const [showLinkPhoneModal, setShowLinkPhoneModal] = useState(false);
+  const [emailMode, setEmailMode] = useState(false);
+  const [emailInput, setEmailInput] = useState('');
+  const [emailOtp, setEmailOtp] = useState('');
+  const [emailOtpSent, setEmailOtpSent] = useState(false);
+  const [loggedInEmail, setLoggedInEmail] = useState('');
+  const emailInputRef = useRef<TextInput>(null);
+  const emailOtpInputRef = useRef<TextInput>(null);
 
   useEffect(() => {
     AsyncStorage.getItem('SMS_AUTO_READ_PERMISSION')
@@ -151,6 +155,8 @@ export default function AuthScreen() {
   const [resendTimer, setResendTimer] = useState(0);
   const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
   const [keyboardHeight, setKeyboardHeight] = useState(0);
+  const recaptchaModalRef = useRef<FirebaseRecaptchaModalRef>(null);
+  const isVerifyingRef = useRef(false);
   const otpInputRef = useRef<TextInput>(null);
   const scrollRef = useRef<ScrollView>(null);
   const pulseAnim = useRef(new Animated.Value(1)).current;
@@ -264,9 +270,21 @@ export default function AuthScreen() {
   const [isRequestingLocation, setIsRequestingLocation] = useState(false);
   const [pendingNavigation, setPendingNavigation] = useState<(() => void) | null>(null);
 
-  // Phone validation: user must fill exactly 10 digits before OTP dispatch buttons are enabled
-  const cleanedPhoneDigits = phone.replace(/[^0-9]/g, '').slice(0, 10);
-  const isPhoneFilled = cleanedPhoneDigits.length === 10;
+  // Sanitize Indian phone numbers (auto-strips leading +91, 91, or 0 when pasted)
+  const sanitizeIndianPhone = (input: string) => {
+    let digits = input.replace(/[^0-9]/g, '');
+    if (digits.startsWith('91') && digits.length > 10) {
+      digits = digits.slice(2);
+    } else if (digits.startsWith('0') && digits.length > 10) {
+      digits = digits.slice(1);
+    }
+    return digits.slice(0, 10);
+  };
+
+  // Phone validation: Indian mobile numbers must be 10 digits starting with 6, 7, 8, or 9
+  const cleanedPhoneDigits = sanitizeIndianPhone(phone);
+  const isValidIndianMobile = api.isValidIndianMobile(cleanedPhoneDigits);
+  const isPhoneFilled = isValidIndianMobile;
   const isOtpFilled = otp.length === expectedOtpLength && expectedOtpLength > 0;
 
   // ── Option A · Glass: swipe deck + morphing mobile-number button ──
@@ -276,6 +294,18 @@ export default function AuthScreen() {
   teaserIndexRef.current = teaserIndex;
   const [phoneMode, setPhoneMode] = useState(false);
   const [likedName, setLikedName] = useState<string | null>(null);
+
+  // Real-time helper text for mobile input
+  const phoneValidationError = useMemo(() => {
+    if (!phoneMode || cleanedPhoneDigits.length === 0) return null;
+    if (!/^[6-9]/.test(cleanedPhoneDigits)) {
+      return 'Indian mobile numbers must start with 6, 7, 8, or 9';
+    }
+    if (cleanedPhoneDigits.length === 10 && !isValidIndianMobile) {
+      return 'Invalid mobile number. Please check the digits.';
+    }
+    return null;
+  }, [phoneMode, cleanedPhoneDigits, isValidIndianMobile]);
   const swipeAnim = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
   const morphAnim = useRef(new Animated.Value(0)).current;
   const goAnim = useRef(new Animated.Value(0)).current;
@@ -438,6 +468,9 @@ export default function AuthScreen() {
     setIsKeyboardVisible(false);
     setPhoneMode(false);
     setPhone('');
+    setLoading(false);
+    phoneAuthService.reset();
+    recaptchaModalRef.current?.reset();
   };
 
   const handleDismissKeyboard = () => {
@@ -537,7 +570,15 @@ export default function AuthScreen() {
   ).current;
 
   const submitPhone = () => {
-    if (!isPhoneFilled || loading) return;
+    if (!isPhoneFilled || loading) {
+      if (cleanedPhoneDigits.length > 0 && !isValidIndianMobile) {
+        Alert.alert(
+          'Invalid Mobile Number',
+          'Please enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.'
+        );
+      }
+      return;
+    }
     handleSendOtp(FEATURE_FLAGS.ENABLE_WHATSAPP_AUTH && isWhatsAppDetected ? 'whatsapp' : 'sms');
   };
 
@@ -829,68 +870,7 @@ export default function AuthScreen() {
     }
   }, [isAutoDetectingOtp, expectedOtpLength, otp]);
 
-  const handleOpenWhatsApp = async () => {
-    try {
-      const url = 'whatsapp://';
-      const supported = await Linking.canOpenURL(url);
-      if (supported) {
-        await Linking.openURL(url);
-      } else {
-        await Linking.openURL('https://web.whatsapp.com');
-      }
-    } catch (e) {
-      Alert.alert('Open WhatsApp', 'Please switch to WhatsApp to view your verification code.');
-    }
-  };
-
-  // Send OTP via live API (WhatsApp or SMS channel)
-  const handleSendOtp = async (channel: 'whatsapp' | 'sms' = authChannel) => {
-    if (!isPhoneFilled) {
-      Alert.alert('Mobile Number Required', 'Please enter a valid 10-digit mobile number first.');
-      return;
-    }
-    const targetChannel = FEATURE_FLAGS.ENABLE_WHATSAPP_AUTH ? channel : 'sms';
-    setLoading(true);
-    setAuthChannel(targetChannel);
-    setAutoDetectedSuccess(false);
-    setOtpFeedbackMsg(null);
-    setOtp('');
-    try {
-      const session = await phoneAuthService.sendOtp(phone, targetChannel);
-      setLoading(false);
-      setOtpSent(true);
-      setResendTimer(30);
-      setExpectedOtpLength(6);
-      const channelLabel = targetChannel === 'whatsapp' ? 'WhatsApp' : 'SMS';
-
-      const isMock = session.isMock || FEATURE_FLAGS.USE_MOCK_OTP;
-      if (isMock) {
-        setOtp('123456');
-        setIsAutoDetectingOtp(false);
-        setAutoDetectedSuccess(true);
-        setOtpFeedbackMsg(session.message || '⚡ Test Mode Active: Verification Code 123456');
-      } else {
-        // Only auto-read if user has explicitly granted permission
-        if (smsPermissionStatus === 'granted') {
-          setIsAutoDetectingOtp(true);
-        } else {
-          setIsAutoDetectingOtp(false);
-        }
-        setOtpFeedbackMsg(session.message || `OTP sent via ${channelLabel}`);
-      }
-
-      setTimeout(() => {
-        otpInputRef.current?.focus();
-        scrollRef.current?.scrollToEnd({ animated: true });
-      }, 250);
-    } catch (e: any) {
-      setLoading(false);
-      setIsAutoDetectingOtp(false);
-      const channelLabel = targetChannel === 'whatsapp' ? 'WhatsApp' : 'SMS';
-      Alert.alert(`${channelLabel} Error`, e.message || `Could not send OTP.`);
-    }
-  };
-
+  // ==================== POST-LOGIN & LOCATION PERMISSION ====================
   const promptLocationIfPending = async (onProceed: () => void) => {
     try {
       const { status } = await Location.getForegroundPermissionsAsync();
@@ -967,101 +947,301 @@ export default function AuthScreen() {
     }
   };
 
+  const handlePostLoginSuccess = async (authRes: any) => {
+    isVerifyingRef.current = false;
+    setLoading(false);
+    hapticFeedback.success();
+
+    const proceedWithNavigation = (action: 'navigate' | 'step2' | 'step4', targetProfile?: any) => {
+      if (action === 'navigate') {
+        api.setOnboardingCompleted(true).catch(() => {});
+        navigateBasedOnCompleteness(targetProfile);
+      } else if (action === 'step2') {
+        setStep(2);
+      } else if (action === 'step4') {
+        setStep(4);
+      }
+    };
+
+    const determineNextStep = async () => {
+      try {
+        const profile = await api.getMyProfile();
+        const isLivenessDone = Boolean((profile.livenessScore && profile.livenessScore >= 0.85) || profile.digilockerVerified);
+        const hasIntent = Boolean(profile.intent || profile.relationshipIntent);
+
+        if (!authRes?.isNewUser && (isLivenessDone || hasIntent || (profile.photos && profile.photos.length > 0) || (profile.displayName && profile.displayName.trim()))) {
+          proceedWithNavigation('navigate', profile);
+          return;
+        }
+
+        if (!isLivenessDone) {
+          proceedWithNavigation('step2');
+        } else if (!hasIntent) {
+          proceedWithNavigation('step4');
+        } else {
+          proceedWithNavigation('navigate', profile);
+        }
+      } catch (err) {
+        if (!authRes?.isNewUser) {
+          proceedWithNavigation('navigate', null);
+        } else {
+          proceedWithNavigation('step2');
+        }
+      }
+    };
+
+    // Ask permission to use location once user is logged in
+    promptLocationIfPending(determineNextStep);
+  };
+
+  // ==================== GOOGLE & EMAIL AUTH HANDLERS ====================
+  const handleGoogleLoginClick = async () => {
+    // 1. Android Native: Directly trigger system Google Account Dialog immediately!
+    if (Platform.OS === 'android' && NativeModules.GoogleAccountPicker?.promptGoogleAccountPicker) {
+      try {
+        const picked = await NativeModules.GoogleAccountPicker.promptGoogleAccountPicker();
+        if (picked && picked.email) {
+          const cleanEmail = picked.email.toLowerCase().trim();
+          const cleanName = cleanEmail.split('@')[0].replace(/[0-9_.-]+/g, ' ').trim();
+          const formattedName =
+            cleanName
+              .split(' ')
+              .filter(Boolean)
+              .map((w: string) => w.charAt(0).toUpperCase() + w.slice(1))
+              .join(' ') || 'User';
+          setInitialGoogleAccount({
+            email: cleanEmail,
+            displayName: formattedName,
+          });
+          setShowGoogleModal(true);
+          return;
+        }
+      } catch (e) {
+        console.warn('[Auth] Android system account picker canceled / error:', e);
+      }
+    }
+
+    // 2. Web / WebView: Directly trigger browser Credential Manager with active user gesture
+    if (Platform.OS === 'web' && typeof window !== 'undefined' && (window.navigator as any)?.credentials?.get) {
+      try {
+        const cred: any = await (window.navigator as any).credentials.get({
+          mediation: 'optional',
+          password: true,
+        });
+        if (cred && cred.id && cred.id.includes('@')) {
+          setInitialGoogleAccount({
+            email: cred.id.toLowerCase().trim(),
+            displayName: cred.name,
+          });
+          setShowGoogleModal(true);
+          return;
+        }
+      } catch (e) {
+        console.warn('Web credential get optional error:', e);
+      }
+    }
+
+    setShowGoogleModal(true);
+  };
+
+  const handleSelectGoogleAccount = async (account: { email: string; displayName?: string; photoUrl?: string }) => {
+    setGoogleLoading(true);
+    try {
+      const res = await api.loginWithGoogle({
+        email: account.email,
+        displayName: account.displayName,
+        photoUrl: account.photoUrl,
+      });
+      setShowGoogleModal(false);
+      setLoggedInEmail(account.email);
+      AsyncStorage.setItem('last_google_account', JSON.stringify(account)).catch(() => {});
+      AsyncStorage.setItem('last_verified_email', account.email).catch(() => {});
+      hapticFeedback.success();
+      if (res.phoneRequired) {
+        setShowLinkPhoneModal(true);
+      } else {
+        handlePostLoginSuccess(res);
+      }
+    } catch (e: any) {
+      Alert.alert('Google Sign-In Failed', e.message || 'Unable to sign in with Google.');
+    } finally {
+      setGoogleLoading(false);
+    }
+  };
+
+  const openEmailMode = (open: boolean) => {
+    setEmailMode(open);
+    if (!open) {
+      setEmailInput('');
+      setEmailOtp('');
+      setEmailOtpSent(false);
+      setIsKeyboardVisible(false);
+      Keyboard.dismiss();
+    } else {
+      setTimeout(() => emailInputRef.current?.focus(), 120);
+    }
+  };
+
+  const handleSendEmailOtp = async () => {
+    const clean = emailInput.trim().toLowerCase();
+    if (!isValidEmail(clean)) {
+      Alert.alert(
+        'Invalid Email Format',
+        'Please enter a valid email address with a valid domain (e.g. name@gmail.com).'
+      );
+      return;
+    }
+    setLoading(true);
+    try {
+      await api.sendEmailOtp(clean);
+      setEmailOtpSent(true);
+      setResendTimer(30);
+      hapticFeedback.success();
+      setTimeout(() => emailOtpInputRef.current?.focus(), 150);
+    } catch (e: any) {
+      Alert.alert('Error', e.message || 'Failed to dispatch email verification code.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifyEmailOtp = async (codeToVerify?: string) => {
+    const code = (codeToVerify || emailOtp).trim();
+    if (code.length < 6) return;
+    setLoading(true);
+    const cleanEmail = emailInput.trim().toLowerCase();
+    try {
+      const res = await api.verifyEmailOtp({
+        email: cleanEmail,
+        otp: code,
+      });
+      setLoggedInEmail(cleanEmail);
+      AsyncStorage.setItem('last_verified_email', cleanEmail).catch(() => {});
+      if (cleanEmail.includes('@gmail.com') || cleanEmail.includes('@googlemail.com')) {
+        const username = cleanEmail.split('@')[0];
+        const formattedName = username.charAt(0).toUpperCase() + username.slice(1);
+        AsyncStorage.setItem('last_google_account', JSON.stringify({
+          email: cleanEmail,
+          displayName: formattedName,
+        })).catch(() => {});
+      }
+      setEmailOtpSent(false);
+      setEmailMode(false);
+      hapticFeedback.success();
+      if (res.phoneRequired) {
+        setShowLinkPhoneModal(true);
+      } else {
+        handlePostLoginSuccess(res);
+      }
+    } catch (e: any) {
+      Alert.alert('Verification Failed', e.message || 'Invalid or expired verification code.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSavePhone = async (phoneE164: string) => {
+    await api.linkPhoneNumber(phoneE164);
+    setPhone(phoneE164);
+    setShowLinkPhoneModal(false);
+    handlePostLoginSuccess({ isNewUser: false });
+  };
+
+  const handleSkipPhone = () => {
+    setShowLinkPhoneModal(false);
+    handlePostLoginSuccess({ isNewUser: false });
+  };
+
+  const handleOpenWhatsApp = async () => {
+    try {
+      const url = 'whatsapp://';
+      const supported = await Linking.canOpenURL(url);
+      if (supported) {
+        await Linking.openURL(url);
+      } else {
+        await Linking.openURL('https://web.whatsapp.com');
+      }
+    } catch (e) {
+      Alert.alert('Open WhatsApp', 'Please switch to WhatsApp to view your verification code.');
+    }
+  };
+
+  // Send OTP via live API (WhatsApp or SMS channel)
+  const handleSendOtp = async (channel: 'whatsapp' | 'sms' = authChannel) => {
+    if (!isValidIndianMobile) {
+      Alert.alert('Invalid Mobile Number', 'Please enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.');
+      return;
+    }
+    if (loading) {
+      return;
+    }
+    const targetChannel = FEATURE_FLAGS.ENABLE_WHATSAPP_AUTH ? channel : 'sms';
+    setLoading(true);
+    setAuthChannel(targetChannel);
+    setAutoDetectedSuccess(false);
+    setOtpFeedbackMsg(null);
+    setOtp('');
+    try {
+      const session = await phoneAuthService.sendOtp(phone, targetChannel, recaptchaModalRef.current);
+      setLoading(false);
+      setOtpSent(true);
+      setResendTimer(30);
+      setExpectedOtpLength(6);
+      const channelLabel = targetChannel === 'whatsapp' ? 'WhatsApp' : 'SMS';
+
+      const isMock = session.isMock || FEATURE_FLAGS.USE_MOCK_OTP;
+      if (isMock) {
+        setOtp('123456');
+        setIsAutoDetectingOtp(false);
+        setAutoDetectedSuccess(true);
+        setOtpFeedbackMsg(session.message || '⚡ Test Mode Active: Verification Code 123456');
+      } else {
+        // Only auto-read if user has explicitly granted permission
+        if (smsPermissionStatus === 'granted') {
+          setIsAutoDetectingOtp(true);
+        } else {
+          setIsAutoDetectingOtp(false);
+        }
+        setOtpFeedbackMsg(session.message || `OTP sent via ${channelLabel}`);
+      }
+
+      setTimeout(() => {
+        otpInputRef.current?.focus();
+        scrollRef.current?.scrollToEnd({ animated: true });
+      }, 250);
+    } catch (e: any) {
+      setLoading(false);
+      setIsAutoDetectingOtp(false);
+      const channelLabel = targetChannel === 'whatsapp' ? 'WhatsApp' : 'SMS';
+      Alert.alert(`${channelLabel} Error`, e.message || `Could not send OTP.`);
+    }
+  };
+
   const handleVerifyOtp = async (codeToVerify?: string) => {
     const finalOtp = (codeToVerify || otp).trim();
     if (!finalOtp || finalOtp.length < expectedOtpLength) {
       Alert.alert('Enter Code', `Enter the ${expectedOtpLength}-digit code.`);
       return;
     }
+
+    // Strict concurrency lock: avoid double verification from rapid taps or auto-clipboard
+    if (isVerifyingRef.current) {
+      return;
+    }
+    isVerifyingRef.current = true;
     setLoading(true);
 
-    // Auto-acquire device GPS location and reverse-geocoded city immediately
-    let userLat: number | undefined;
-    let userLon: number | undefined;
-    let userCity: string | undefined;
-
     try {
-      const { status } = await Location.requestForegroundPermissionsAsync();
-      if (status === 'granted') {
-        const loc = await Location.getCurrentPositionAsync({
-          accuracy: Location.Accuracy.Balanced,
-        });
-        if (loc?.coords) {
-          userLat = loc.coords.latitude;
-          userLon = loc.coords.longitude;
-          try {
-            const geo = await Location.reverseGeocodeAsync({
-              latitude: userLat,
-              longitude: userLon,
-            });
-            if (geo && geo.length > 0) {
-              userCity = (geo[0].city || geo[0].subregion || geo[0].district || geo[0].region) ?? undefined;
-            }
-          } catch (e) {}
-        }
-      }
-    } catch (e) {
-      console.warn('Location capture during OTP verify:', e);
-    }
-
-    try {
+      // Instant verification: DO NOT block on GPS satellite acquisition
       const res = await phoneAuthService.verifyOtp(phone, finalOtp, {
         channel: authChannel,
-        latitude: userLat,
-        longitude: userLon,
-        city: userCity,
       });
-      setLoading(false);
       if (res?.whatsappVerified || authChannel === 'whatsapp') {
         setWhatsappVerified(true);
       }
-
-      // Persist location immediately to profile and DB
-      if (userLat != null && userLon != null) {
-        api.updateLocation(userLat, userLon, userCity).catch(() => {});
-      }
-
-      const proceedWithLocation = (action: 'navigate' | 'step2' | 'step4', targetProfile?: any) => {
-        promptLocationIfPending(async () => {
-          if (action === 'navigate') {
-            await api.setOnboardingCompleted(true);
-            navigateBasedOnCompleteness(targetProfile);
-          } else if (action === 'step2') {
-            setStep(2);
-          } else if (action === 'step4') {
-            setStep(4);
-          }
-        });
-      };
-
-      // Check existing user profile and verifications so returning users bypass redundant steps:
-      try {
-        const profile = await api.getMyProfile();
-        const isLivenessDone = Boolean((profile.livenessScore && profile.livenessScore >= 0.85) || profile.digilockerVerified);
-        const hasIntent = Boolean(profile.intent || profile.relationshipIntent);
-
-        // If returning user or user already completed liveness/intent, or has an active profile/photos:
-        if (!res?.isNewUser && (isLivenessDone || hasIntent || (profile.photos && profile.photos.length > 0) || (profile.displayName && profile.displayName.trim()))) {
-          proceedWithLocation('navigate', profile);
-          return;
-        }
-
-        // For new or partially onboarded users, only navigate to the missing step:
-        if (!isLivenessDone) {
-          proceedWithLocation('step2');
-        } else if (!hasIntent) {
-          proceedWithLocation('step4');
-        } else {
-          proceedWithLocation('navigate', profile);
-        }
-      } catch (err) {
-        if (!res?.isNewUser) {
-          proceedWithLocation('navigate', null);
-        } else {
-          proceedWithLocation('step2');
-        }
-      }
+      handlePostLoginSuccess(res);
     } catch (e: any) {
+      isVerifyingRef.current = false;
       setLoading(false);
       Alert.alert('Verification Failed', e.message || 'Invalid or expired OTP.');
     }
@@ -1167,18 +1347,24 @@ export default function AuthScreen() {
           {step === 1 && (
             <TouchableWithoutFeedback onPress={handleDismissKeyboard} accessible={false}>
               <View style={[styles.optAPageContainer, isKeyboardVisible && { overflow: 'visible' }]}>
-              {/* Top Wordmark & Online Badge Header */}
+              {/* Top Wordmark & Audio Vibe Bar (Concept A: Raya Style) */}
               <View style={[styles.optATopBar, { width: deckWidth }]}>
-                <View style={styles.brandLogoRow}>
-                  <View style={styles.brandLogoIconGlow}>
-                    <Text style={styles.brandLogoIconText}>🔥</Text>
+                <View>
+                  <View style={styles.brandLogoRow}>
+                    <BlunderRWordmark size="md" slant={true} lightMode={false} />
                   </View>
-                  <BlunderRWordmark size="md" slant={true} lightMode={false} />
+                  <Text style={styles.optATagline}>CURATED INTENTIONAL DATING</Text>
                 </View>
-                <View style={styles.optAOnlinePill}>
-                  <View style={styles.optALiveDot} />
-                  <Text style={styles.optAOnlineText}>1,240 online</Text>
-                </View>
+                <TouchableOpacity
+                  activeOpacity={0.8}
+                  style={styles.optAAudioPill}
+                  onPress={() => {
+                    hapticFeedback.light();
+                    setIsPlayingVoice(!isPlayingVoice);
+                  }}>
+                  <Text style={styles.optAAudioWave}>{isPlayingVoice ? '🎧' : '🔇'}</Text>
+                  <Text style={styles.optAAudioText}>{isPlayingVoice ? 'Indiranagar 2AM' : 'Muted'}</Text>
+                </TouchableOpacity>
               </View>
 
               {/* Center Main Content: Deck + Login Area directly anchored */}
@@ -1214,11 +1400,11 @@ export default function AuthScreen() {
                       },
                     ]}
                     pointerEvents="none">
-                    <Image
+                    <ExpoImage
                       source={nextTeaser.localImage || { uri: nextTeaser.photo }}
                       style={styles.optACardImage}
-                      resizeMode="cover"
-                      fadeDuration={0}
+                      contentFit="cover"
+                      transition={200}
                     />
                     <View style={styles.optACardShade} />
                     <View style={styles.optACardTopBadges}>
@@ -1258,11 +1444,11 @@ export default function AuthScreen() {
                         ],
                       },
                     ]}>
-                    <Image
+                    <ExpoImage
                       source={currentTeaser.localImage || { uri: currentTeaser.photo }}
                       style={styles.optACardImage}
-                      resizeMode="cover"
-                      fadeDuration={0}
+                      contentFit="cover"
+                      transition={200}
                     />
                     <View style={styles.optACardShade} />
 
@@ -1284,157 +1470,163 @@ export default function AuthScreen() {
                       </View>
                     </View>
 
-                    {/* Integrated Bottom Overlay Tray over photo */}
+                    {/* Integrated Bottom Overlay Tray over photo (Concept A: Raya Style) */}
                     <View style={[styles.optACardBottomTray, isKeyboardVisible && styles.optACardBottomTrayCompact]}>
-                      {/* Profile Info */}
+                      {/* Model Micro Identity & Value Prop */}
                       <View style={[styles.optACardInfo, isKeyboardVisible && styles.optACardInfoCompact]}>
-                        <Text style={[styles.optACardName, isKeyboardVisible && styles.optACardNameCompact]}>
-                          {currentTeaser.name}, {currentTeaser.age} <Text style={styles.optACardVerified}>✓</Text>
-                        </Text>
+                        <View style={styles.optAIdentityRow}>
+                          <View style={styles.optANameWithDotRow}>
+                            <View style={styles.optALiveDot} />
+                            <Text style={[styles.optACardName, isKeyboardVisible && styles.optACardNameCompact]}>
+                              {currentTeaser.name}, {currentTeaser.age} <Text style={styles.optACardVerified}>✓</Text>
+                            </Text>
+                          </View>
+                          <View style={styles.optAMatchPill}>
+                            <Text style={styles.optAMatchPillText}>96% Match</Text>
+                          </View>
+                        </View>
                         {!isKeyboardVisible && (
                           <>
                             <Text style={styles.optACardMeta}>📍 {currentTeaser.meta}</Text>
-                            <View style={styles.optAChip}>
-                              <Text style={styles.optAChipText}>{currentTeaser.chip}</Text>
-                            </View>
+                            <Text style={styles.optAValuePropText}>
+                              Meet high-intent singles verified via DigiLocker & zero-tolerance ghosting shield.
+                            </Text>
                           </>
                         )}
                       </View>
 
-                      {/* Action Buttons (✕, ★, ❤️) - visible only in resting state */}
-                      {!phoneMode && !otpSent && (
-                        <View style={styles.optACardActions}>
-                          <TouchableOpacity
-                            style={styles.optAActPass}
-                            activeOpacity={0.8}
-                            onPress={() => flyCard('left')}>
-                            <Text style={styles.optAActPassIcon}>✕</Text>
-                          </TouchableOpacity>
-                          <TouchableOpacity
-                            style={styles.optAActStar}
-                            activeOpacity={0.8}
-                            onPress={() => flyCard('up')}>
-                            <Text style={styles.optAActStarIcon}>★</Text>
-                          </TouchableOpacity>
-                          <TouchableOpacity
-                            style={styles.optAActLike}
-                            activeOpacity={0.85}
-                            onPress={() => flyCard('right')}>
-                            <Text style={styles.optAActLikeIcon}>❤️</Text>
-                          </TouchableOpacity>
-                        </View>
-                      )}
-
                       {/* Overlaid Login Controls directly over photo base */}
                       <View style={styles.optALoginSlot}>
-                        {!otpSent ? (
-                          !phoneMode ? (
-                            <TouchableOpacity
-                              key="phone-cta-btn"
-                              style={styles.optACtaBtn}
-                              activeOpacity={0.85}
-                              accessibilityRole="button"
-                              onPress={() => openPhoneMode(true)}>
-                              <Text style={styles.optACtaText}>📱  Continue with Mobile Number</Text>
-                            </TouchableOpacity>
-                          ) : (
-                            <TouchableOpacity
-                              key="phone-input-row"
-                              activeOpacity={1}
-                              style={styles.optAFieldRow}
-                              onPress={() => phoneInputRef.current?.focus()}>
-                              <View style={styles.optACountryCodeBox}>
-                                <Text style={styles.optACountryCodeText}>🇮🇳 +91</Text>
-                              </View>
-                              <TextInput
-                                ref={phoneInputRef}
-                                style={styles.optAPhoneInput}
-                                value={phone}
-                                autoFocus={true}
-                                onChangeText={(text) => {
-                                  const digits = text.replace(/[^0-9]/g, '').slice(0, 10);
-                                  setPhone(digits);
-                                }}
-                                onFocus={() => {
-                                  setIsKeyboardVisible(true);
-                                  setPhoneMode(true);
-                                }}
-                                onBlur={() => {
-                                  setIsKeyboardVisible(false);
-                                }}
-                                placeholder="Mobile number"
-                                placeholderTextColor="#5D6679"
-                                keyboardType="phone-pad"
-                                textContentType="telephoneNumber"
-                                autoComplete="tel"
-                                maxLength={10}
-                                returnKeyType="done"
-                                onSubmitEditing={submitPhone}
-                              />
+                        {!emailOtpSent ? (
+                          !emailMode ? (
+                            <View style={{ width: '100%', gap: 9 }}>
+                              {/* 1. Continue with Google Button */}
+                              <TouchableOpacity
+                                key="google-cta-btn"
+                                style={styles.googleCtaBtn}
+                                activeOpacity={0.88}
+                                accessibilityRole="button"
+                                onPress={handleGoogleLoginClick}>
+                                <View style={styles.googleIconBadge}>
+                                  <Text style={styles.googleGLetter}>G</Text>
+                                </View>
+                                <Text style={styles.googleCtaText}>Continue with Google</Text>
+                              </TouchableOpacity>
 
-                              {/* Arrow Button pops in on 10 digits, otherwise close button */}
-                              {isPhoneFilled ? (
-                                <Animated.View style={{ transform: [{ scale: goAnim }] }}>
+                              {/* 2. Continue with Email Button */}
+                              <TouchableOpacity
+                                key="email-cta-btn"
+                                style={styles.emailCtaBtn}
+                                activeOpacity={0.78}
+                                accessibilityRole="button"
+                                onPress={() => openEmailMode(true)}>
+                                <Text style={styles.emailCtaIcon}>✉️</Text>
+                                <Text style={styles.emailCtaText}>Continue with Email</Text>
+                              </TouchableOpacity>
+
+                              {/* Terms & Privacy Disclaimer */}
+                              <View style={styles.optADisclaimerRow}>
+                                <Text style={styles.optADisclaimerText}>
+                                  By continuing, you agree to our{' '}
+                                  <Text
+                                    style={styles.optADisclaimerLink}
+                                    onPress={() => Linking.openURL('https://blunderr.in/terms')}>
+                                    Terms
+                                  </Text>
+                                  {' '}&{' '}
+                                  <Text
+                                    style={styles.optADisclaimerLink}
+                                    onPress={() => Linking.openURL('https://blunderr.in/privacy')}>
+                                    Privacy Policy
+                                  </Text>
+                                </Text>
+                              </View>
+                            </View>
+                          ) : (
+                            /* Email Input Field */
+                            <View style={{ width: '100%' }}>
+                              <TouchableOpacity
+                                key="email-input-row"
+                                activeOpacity={1}
+                                style={styles.optAFieldRow}
+                                onPress={() => emailInputRef.current?.focus()}>
+                                <View style={styles.optACountryCodeBox}>
+                                  <Text style={styles.optACountryCodeText}>✉️</Text>
+                                </View>
+                                <TextInput
+                                  ref={emailInputRef}
+                                  style={styles.optAPhoneInput}
+                                  value={emailInput}
+                                  autoFocus={true}
+                                  onChangeText={setEmailInput}
+                                  onFocus={() => setIsKeyboardVisible(true)}
+                                  onBlur={() => setIsKeyboardVisible(false)}
+                                  placeholder="Enter your email address"
+                                  placeholderTextColor="#5D6679"
+                                  keyboardType="email-address"
+                                  autoCapitalize="none"
+                                  autoCorrect={false}
+                                  returnKeyType="done"
+                                  onSubmitEditing={handleSendEmailOtp}
+                                />
+                                {isValidEmail(emailInput) ? (
                                   <TouchableOpacity
                                     style={styles.optAGoBtn}
                                     activeOpacity={0.85}
-                                    accessibilityRole="button"
                                     disabled={loading}
-                                    onPress={submitPhone}>
+                                    onPress={handleSendEmailOtp}>
                                     {loading ? (
                                       <ActivityIndicator color="#fff" size="small" />
                                     ) : (
                                       <ForwardArrowIcon size={18} color="#FFFFFF" />
                                     )}
                                   </TouchableOpacity>
-                                </Animated.View>
-                              ) : (
-                                <TouchableOpacity
-                                  style={styles.optAClosePhoneBtn}
-                                  activeOpacity={0.7}
-                                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                                  onPress={closePhoneMode}>
-                                  <Text style={styles.optAClosePhoneIcon}>✕</Text>
-                                </TouchableOpacity>
-                              )}
-                            </TouchableOpacity>
+                                ) : (
+                                  <TouchableOpacity
+                                    style={styles.optAClosePhoneBtn}
+                                    activeOpacity={0.7}
+                                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                                    onPress={() => openEmailMode(false)}>
+                                    <Text style={styles.optAClosePhoneIcon}>✕</Text>
+                                  </TouchableOpacity>
+                                )}
+                              </TouchableOpacity>
+                            </View>
                           )
                         ) : (
-                          /* OTP Verification inline in the same spot */
+                          /* Email OTP Verification inline in the same spot */
                           <View style={styles.optAOtpBox}>
                             <View style={styles.optAOtpHeaderBar}>
                               <Text style={styles.optAOtpTitle}>
-                                Code sent to <Text style={styles.optAOtpNumber}>+91 ••••• •{cleanedPhoneDigits.slice(-4)}</Text>
+                                Code sent to <Text style={styles.optAOtpNumber}>{emailInput}</Text>
                               </Text>
                               <TouchableOpacity
                                 onPress={() => {
-                                  setOtpSent(false);
-                                  setOtp('');
-                                  setResendTimer(0);
-                                  openPhoneMode(true);
+                                  setEmailOtpSent(false);
+                                  setEmailOtp('');
+                                  openEmailMode(true);
                                 }}
                                 hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-                                <Text style={styles.optAChangeLink}>Change</Text>
+                                <Text style={styles.optAChangeLink}>Edit</Text>
                               </TouchableOpacity>
                             </View>
 
-                            {/* Liquid OTP Boxes with arrow button on completion */}
                             <View style={styles.optAOtpRowWithButton}>
                               <TouchableOpacity
                                 activeOpacity={1}
-                                onPress={() => otpInputRef.current?.focus()}
+                                onPress={() => emailOtpInputRef.current?.focus()}
                                 style={styles.optAOtpBoxesTouchable}>
                                 <View style={styles.optAOtpBoxesRow} pointerEvents="none">
-                                  {Array.from({ length: expectedOtpLength }).map((_, idx) => {
-                                    const digit = otp[idx] || '';
-                                    const isFocused = otp.length === idx;
+                                  {[0, 1, 2, 3, 4, 5].map((idx) => {
+                                    const digit = emailOtp[idx] || '';
+                                    const isFocused = emailOtp.length === idx;
                                     return (
                                       <View
                                         key={idx}
                                         style={[
                                           styles.liquidOtpBox,
                                           isFocused && styles.liquidOtpBoxFocused,
-                                          otp.length === expectedOtpLength && styles.liquidOtpBoxSuccess,
+                                          emailOtp.length === 6 && styles.liquidOtpBoxSuccess,
                                         ]}>
                                         <Text style={styles.otpDigit}>{digit}</Text>
                                       </View>
@@ -1442,38 +1634,38 @@ export default function AuthScreen() {
                                   })}
                                 </View>
                                 <TextInput
-                                  ref={otpInputRef}
-                                  value={otp}
+                                  ref={emailOtpInputRef}
+                                  value={emailOtp}
                                   onChangeText={(val) => {
-                                    const digitsOnly = val.replace(/[^0-9]/g, '').slice(0, expectedOtpLength);
-                                    setOtp(digitsOnly);
+                                    const digitsOnly = val.replace(/[^0-9]/g, '').slice(0, 6);
+                                    setEmailOtp(digitsOnly);
+                                    if (digitsOnly.length === 6) {
+                                      handleVerifyEmailOtp(digitsOnly);
+                                    }
                                   }}
                                   onFocus={() => setIsKeyboardVisible(true)}
                                   onBlur={() => setIsKeyboardVisible(false)}
                                   keyboardType="number-pad"
-                                  maxLength={expectedOtpLength}
+                                  maxLength={6}
                                   style={styles.hiddenOtpInput}
                                   autoFocus
-                                  textContentType="oneTimeCode"
-                                  autoComplete="sms-otp"
                                   returnKeyType="done"
                                   onSubmitEditing={() => {
-                                    if (isOtpFilled) {
-                                      handleVerifyOtp(otp);
+                                    if (emailOtp.length === 6) {
+                                      handleVerifyEmailOtp();
                                     }
                                   }}
                                 />
                               </TouchableOpacity>
 
-                              {/* Arrow Button pops in on OTP completion */}
-                              {isOtpFilled && (
+                              {emailOtp.length === 6 && (
                                 <Animated.View style={{ transform: [{ scale: otpGoAnim }], marginLeft: 8 }}>
                                   <TouchableOpacity
                                     style={styles.optAGoBtn}
                                     activeOpacity={0.85}
                                     accessibilityRole="button"
                                     disabled={loading}
-                                    onPress={() => handleVerifyOtp(otp)}>
+                                    onPress={() => handleVerifyEmailOtp()}>
                                     {loading ? (
                                       <ActivityIndicator color="#fff" size="small" />
                                     ) : (
@@ -1484,75 +1676,17 @@ export default function AuthScreen() {
                               )}
                             </View>
 
-                            {/* Resend Row */}
                             <View style={styles.optAOtpActionsRow}>
                               {resendTimer > 0 ? (
                                 <Text style={styles.optAResendTimer}>Resend in {resendTimer}s</Text>
                               ) : (
                                 <TouchableOpacity
-                                  onPress={() => {
-                                    setResendTimer(30);
-                                    handleSendOtp(FEATURE_FLAGS.ENABLE_WHATSAPP_AUTH && isWhatsAppDetected ? 'whatsapp' : 'sms');
-                                  }}
+                                  onPress={handleSendEmailOtp}
                                   disabled={loading}>
                                   <Text style={styles.optAResendLink}>Resend code</Text>
                                 </TouchableOpacity>
                               )}
                             </View>
-
-                            {/* SMS AUTO-READ EXPLICIT PERMISSION CARD */}
-                            {smsPermissionStatus === 'undecided' && (
-                              <View style={styles.smsPermissionCard}>
-                                <Text style={styles.smsPermissionTitle}>⚡ Auto-Read SMS Code?</Text>
-                                <Text style={styles.smsPermissionDesc}>
-                                  Allow BlunderR to automatically detect and fill your verification code as soon as it arrives.
-                                </Text>
-                                <View style={styles.smsPermissionBtnRow}>
-                                  <TouchableOpacity
-                                    style={styles.smsAllowBtn}
-                                    activeOpacity={0.8}
-                                    onPress={async () => {
-                                      setSmsPermissionStatus('granted');
-                                      await AsyncStorage.setItem('SMS_AUTO_READ_PERMISSION', 'granted');
-                                      setIsAutoDetectingOtp(true);
-                                      hapticFeedback.success();
-                                    }}>
-                                    <Text style={styles.smsAllowBtnText}>Allow Auto-Read ✓</Text>
-                                  </TouchableOpacity>
-                                  <TouchableOpacity
-                                    style={styles.smsDenyBtn}
-                                    activeOpacity={0.8}
-                                    onPress={async () => {
-                                      setSmsPermissionStatus('denied');
-                                      await AsyncStorage.setItem('SMS_AUTO_READ_PERMISSION', 'denied');
-                                      setIsAutoDetectingOtp(false);
-                                      otpInputRef.current?.focus();
-                                    }}>
-                                    <Text style={styles.smsDenyBtnText}>Enter Manually</Text>
-                                  </TouchableOpacity>
-                                </View>
-                              </View>
-                            )}
-
-                            {/* USER-CONTROLLED AUTO-READ TOGGLE (when decided) */}
-                            {smsPermissionStatus !== 'undecided' && (
-                              <TouchableOpacity
-                                style={styles.smsToggleRow}
-                                activeOpacity={0.7}
-                                onPress={async () => {
-                                  const nextStatus = smsPermissionStatus === 'granted' ? 'denied' : 'granted';
-                                  setSmsPermissionStatus(nextStatus);
-                                  await AsyncStorage.setItem('SMS_AUTO_READ_PERMISSION', nextStatus);
-                                  setIsAutoDetectingOtp(nextStatus === 'granted');
-                                  hapticFeedback.selection();
-                                }}>
-                                <Text style={styles.smsToggleText}>
-                                  {smsPermissionStatus === 'granted'
-                                    ? '⚡ Auto-reading SMS active (Tap to disable)'
-                                    : '✍️ Manual SMS entry (Tap to allow auto-read)'}
-                                </Text>
-                              </TouchableOpacity>
-                            )}
                           </View>
                         )}
                       </View>
@@ -2045,6 +2179,29 @@ export default function AuthScreen() {
         visible={showLivenessModal}
         onClose={() => setShowLivenessModal(false)}
         onSuccess={handleLivenessSuccess}
+      />
+
+      {/* Google Phone Auth reCAPTCHA Modal Bridge */}
+      <FirebaseRecaptchaModal ref={recaptchaModalRef} />
+
+      {/* Google Account Selector Sheet Modal */}
+      <GoogleAccountModal
+        visible={showGoogleModal}
+        loading={googleLoading}
+        initialAccount={initialGoogleAccount}
+        onClose={() => {
+          setShowGoogleModal(false);
+          setInitialGoogleAccount(null);
+        }}
+        onSelectAccount={handleSelectGoogleAccount}
+      />
+
+      {/* Immediate Post-Login Phone Number Linking Modal */}
+      <LinkPhoneModal
+        visible={showLinkPhoneModal}
+        userEmail={loggedInEmail}
+        onSavePhone={handleSavePhone}
+        onSkip={handleSkipPhone}
       />
     </SafeAreaView>
   );
@@ -4190,6 +4347,36 @@ const styles = StyleSheet.create({
     paddingBottom: 4,
     zIndex: 10,
   },
+  optATagline: {
+    color: '#FF6E85',
+    fontSize: 9.5,
+    fontWeight: '800',
+    letterSpacing: 1.2,
+    marginTop: 2,
+    textTransform: 'uppercase',
+  },
+  optAAudioPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+    paddingVertical: 5,
+    paddingHorizontal: 10,
+    borderRadius: 14,
+    ...Platform.select({
+      web: { backdropFilter: 'blur(10px)', cursor: 'pointer' },
+    }),
+  },
+  optAAudioWave: {
+    fontSize: 12,
+  },
+  optAAudioText: {
+    color: '#E2E8F0',
+    fontSize: 11,
+    fontWeight: '700',
+  },
   optAOnlinePill: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -4350,6 +4537,38 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     marginTop: 2,
   },
+  optAIdentityRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    width: '100%',
+  },
+  optANameWithDotRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flex: 1,
+  },
+  optAMatchPill: {
+    backgroundColor: 'rgba(255, 56, 92, 0.15)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 56, 92, 0.45)',
+    paddingVertical: 2,
+    paddingHorizontal: 8,
+    borderRadius: 8,
+  },
+  optAMatchPillText: {
+    color: '#FF6E85',
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  optAValuePropText: {
+    color: 'rgba(226, 232, 240, 0.82)',
+    fontSize: 11.5,
+    fontWeight: '500',
+    lineHeight: 16,
+    marginTop: 4,
+  },
   optAChip: {
     alignSelf: 'flex-start',
     marginTop: 4,
@@ -4479,6 +4698,95 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     alignItems: 'center',
   },
+  googleCtaBtn: {
+    width: '100%',
+    height: 50,
+    minHeight: 50,
+    borderRadius: 25,
+    backgroundColor: '#FFFFFF',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 16,
+    zIndex: 40,
+    ...Platform.select({
+      web: {
+        boxShadow: '0 6px 20px rgba(0, 0, 0, 0.35)',
+        cursor: 'pointer',
+      },
+      default: {
+        shadowColor: '#000',
+        shadowOffset: { width: 0, height: 4 },
+        shadowOpacity: 0.3,
+        shadowRadius: 8,
+        elevation: 6,
+      },
+    }),
+  },
+  googleIconBadge: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    backgroundColor: '#F1F5F9',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 10,
+  },
+  googleGLetter: {
+    fontSize: 16,
+    fontWeight: '900',
+    color: '#4285F4',
+  },
+  googleCtaText: {
+    color: '#1F2937',
+    fontSize: 14,
+    fontWeight: '700',
+    letterSpacing: 0.2,
+  },
+  emailCtaBtn: {
+    width: '100%',
+    height: 42,
+    minHeight: 42,
+    borderRadius: 21,
+    backgroundColor: 'rgba(255, 255, 255, 0.1)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 16,
+    zIndex: 40,
+    ...Platform.select({
+      web: {
+        cursor: 'pointer',
+      },
+    }),
+  },
+  emailCtaText: {
+    color: 'rgba(255, 255, 255, 0.85)',
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  emailCtaIcon: {
+    fontSize: 14,
+    marginRight: 8,
+  },
+  optADisclaimerRow: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingTop: 4,
+    paddingHorizontal: 8,
+  },
+  optADisclaimerText: {
+    color: '#64748B',
+    fontSize: 10.5,
+    textAlign: 'center',
+    lineHeight: 15,
+  },
+  optADisclaimerLink: {
+    color: '#94A3B8',
+    textDecorationLine: 'underline',
+  },
   optACtaBtn: {
     width: '100%',
     height: 50,
@@ -4543,6 +4851,23 @@ const styles = StyleSheet.create({
         elevation: 6,
       },
     }),
+  },
+  phoneErrorBadge: {
+    marginTop: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 12,
+    backgroundColor: 'rgba(239, 68, 68, 0.15)',
+    borderWidth: 1,
+    borderColor: 'rgba(239, 68, 68, 0.4)',
+    alignSelf: 'center',
+  },
+  phoneErrorBadgeText: {
+    color: '#FCA5A5',
+    fontSize: 11,
+    fontWeight: '700',
+    textAlign: 'center',
+    letterSpacing: 0.2,
   },
   optACountryCodeBox: {
     paddingRight: 8,

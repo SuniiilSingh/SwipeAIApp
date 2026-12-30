@@ -32,23 +32,28 @@ export const FEATURE_FLAGS = {
   ENABLE_SHADOW_SHIELD: true,
 
   /**
-   * UPI Micro-Sachet Store & Instant Orders.
-   * Disabled for 100% Free Play Store V1.0 launch review.
+   * Direct SBI UPI Payment Rail in Native Mobile App.
+   * Enabled for direct 0%-fee UPI Intent & QR checkout.
    */
-  ENABLE_UPI_PAYMENTS: false,
+  ENABLE_UPI_PAYMENTS: true,
+
+  /**
+   * Cards & NetBanking Payment Rail (Cashfree / Razorpay).
+   * Disabled for now via feature flag until live card gateway keys are configured.
+   */
+  ENABLE_CARD_PAYMENTS: false,
 
   /**
    * VibeStore Tab & Payment Paywalls.
-   * Disabled for 100% Free Play Store V1.0 launch review.
-   * Set to true once Google Play Billing is connected in V1.1.
+   * Enabled for live payment release.
    */
-  ENABLE_STORE: false,
+  ENABLE_STORE: true,
 
   /**
    * Virtual Chai Audio/Video Masked Calling.
    * Set to false for V1.0 launch; will be enabled in V1.1 feature update.
    */
-  ENABLE_CALLING: false,
+  ENABLE_CALLING: true,
 
   /**
    * Light Mode Theme Support.
@@ -63,4 +68,4 @@ export const FEATURE_FLAGS = {
    * Locked to FALSE for production real SMS OTP delivery via Google Firebase Phone Auth.
    */
   USE_MOCK_OTP: false,
-};
+} as const;

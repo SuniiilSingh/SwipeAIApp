@@ -6,7 +6,6 @@ import {
   Dimensions,
   Easing,
   FlatList,
-  Image,
   Modal,
   PanResponder,
   Platform,
@@ -47,6 +46,7 @@ import { LifestyleSyncModal } from '@/components/lifestyle-sync-modal';
 import { getEngagementStatus, recordSwipeEvent, markInterstitialShownToday } from '@/utils/engagement-cadence';
 import { useThemedStyles } from '@/context/theme-context';
 import { getCommunityColor, getMetroLineColor } from '@/utils/metro-colors';
+import { getCandidatePersonalityBadges } from '@/utils/personality';
 
 const PRESERVE_PHOTO_SCRIM_STYLES = [
   'photoBottomScrim',
@@ -133,6 +133,8 @@ const FALLBACK_DISCOVERY_CANDIDATES: CandidateCard[] = [
     },
     selectedMemeTitle: 'Sunday morning artisanal coffee rituals ☕',
     selectedMemeUrl: MEME_ASSETS[3],
+    profilePromptQuestion: 'My Sunday ritual in Indiranagar...',
+    profilePromptAnswer: 'Finding the crispiest dosas at 8 AM, then hunting for pre-loved books at Blossom.',
   },
   {
     userId: 'c_kabir_27',
@@ -169,6 +171,8 @@ const FALLBACK_DISCOVERY_CANDIDATES: CandidateCard[] = [
     },
     selectedMemeTitle: 'Pushing code directly to production on Friday 💻',
     selectedMemeUrl: MEME_ASSETS[1],
+    profilePromptQuestion: 'The fastest way to my heart...',
+    profilePromptAnswer: 'Good filter coffee and spontaneous road trips into the Western Ghats.',
   },
   {
     userId: 'c_ananya_24',
@@ -559,16 +563,8 @@ export default function DiscoveryScreen() {
       const hasOrientation = Boolean(myProfile.sexualOrientation);
       const completionPct = myProfile.completionPercentage || 0;
 
-      // ⚠️ Check if primary photo failed biometric face match (< 60%) or profile was rejected
-      if (
-        myProfile?.livenessStatus === 'PRIMARY_PHOTO_FAILED' ||
-        myProfile?.livenessStatus === 'MISMATCH_DETECTED' ||
-        (myProfile?.verificationStatus === 'REJECTED' && myProfile?.livenessStatus !== 'RETRY_NEEDED')
-      ) {
-        setShowPhotoMismatchModal(true);
-      } else if (myProfile?.needsLivenessRetry || myProfile?.livenessStatus === 'RETRY_NEEDED') {
-        setShowLivenessRetakeModal(true);
-      }
+      // Keep scrolling/browsing uninterrupted: do NOT auto-open verification or photo-mismatch modals
+      // on the Discovery feed (users can review/retry cleanly from Profile or Matches/Chat gates).
 
       if (!hasName || !hasGender || !hasOrientation || completionPct < 30) {
         setLoading(false);
@@ -818,24 +814,56 @@ export default function DiscoveryScreen() {
       }
 
       setRemainingSwipes(res.remainingDailySwipes);
-    } catch (e) {}
+    } catch (e: any) {
+      const errMsg = e?.message || '';
+      if (errMsg.includes('exhausted') || errMsg.includes('limit') || errMsg.includes('Weekend Pass') || errMsg.includes('VIP')) {
+        hapticFeedback.warning();
+        setRemainingSwipes(0);
+        setGatingFeature('SWIPE');
+        setGatingModalVisible(true);
+      }
+    }
 
     setCommentText('');
     setCommentModalVisible(false);
   };
 
-  const handleRewind = () => {
-    if (FEATURE_FLAGS.ENABLE_STORE && !userProfile?.hasActivePass) {
+  const handleRewind = async () => {
+    if (
+      FEATURE_FLAGS.ENABLE_STORE &&
+      !userProfile?.hasActivePass &&
+      (userProfile?.rewindsBalance ?? 0) <= 0
+    ) {
       hapticFeedback.warning();
       setGatingFeature('REWIND');
       setGatingModalVisible(true);
       return;
     }
-    if (swipedHistory.length === 0) {
-      showToast('No swiped profiles to rewind!');
+
+    hapticFeedback.medium();
+    const res = await api.rewindLastPass();
+    if (res.success) {
+      const targetCard = res.restoredCandidate || swipedHistory[0]?.candidate;
+      if (swipedHistory.length > 0) {
+        setSwipedHistory((prev) => prev.slice(1));
+      }
+      if (typeof res.rewindsBalance === 'number') {
+        setUserProfile((prev) => (prev ? { ...prev, rewindsBalance: res.rewindsBalance } : prev));
+      }
+      if (targetCard) {
+        setCandidates((prev) => [
+          targetCard,
+          ...prev.filter((c) => c.userId !== targetCard.userId),
+        ]);
+      }
+      showToast(res.message || `↺ Restored ${targetCard?.displayName || 'last profile'}`);
       return;
     }
-    hapticFeedback.medium();
+
+    if (swipedHistory.length === 0) {
+      showToast(res.message || 'No recent passed profiles to rewind!');
+      return;
+    }
     const [lastSwiped, ...restHistory] = swipedHistory;
     setSwipedHistory(restHistory);
     setCandidates((prev) => [
@@ -1085,7 +1113,14 @@ interface SwipeableCardProps {
   onLike: (item: CandidateCard) => void;
   onPass: (item: CandidateCard) => void;
   onSendChai: (item: CandidateCard) => void;
-  onSparkNote?: (item: CandidateCard) => void;
+  onSparkNote?: (
+    item: CandidateCard,
+    contextType?: ContextType,
+    contextTargetId?: string,
+    contextTitle?: string,
+    previewUrl?: string,
+    promptText?: string
+  ) => void;
   onOpenDetails: (item: CandidateCard) => void;
   onRewind?: () => void;
   canRewind?: boolean;
@@ -1293,6 +1328,7 @@ function SwipeableCandidateCard({
             contentFit="cover"
             contentPosition="top center"
             cachePolicy="memory-disk"
+            blurRadius={nextItem.isDiscreetMode ? 26 : undefined}
           />
           <View style={styles.photoTopRow}>
             <View style={{ flex: 1 }} />
@@ -1428,7 +1464,18 @@ function SwipeableCandidateCard({
             cachePolicy="memory-disk"
             transition={150}
             recyclingKey={item.userId}
+            blurRadius={item.isDiscreetMode ? 26 : undefined}
           />
+
+          {item.isDiscreetMode && (
+            <View style={styles.discreetCardOverlay} pointerEvents="none">
+              <View style={styles.discreetIconBadge}>
+                <Text style={{ fontSize: 20 }}>🔒</Text>
+              </View>
+              <Text style={styles.discreetCardTitle}>Discreet Profile</Text>
+              <Text style={styles.discreetCardSub}>Photo unlocks upon mutual spark</Text>
+            </View>
+          )}
 
           {/* Top Badges Overlaid on Photo (Head View 100% Unobstructed) */}
           <View style={styles.photoTopRow}>
@@ -1439,6 +1486,29 @@ function SwipeableCandidateCard({
               </Text>
             </View>
           </View>
+
+          {/* Floating Targeted Photo Spark Button (Hinge-Style) */}
+          <TouchableOpacity
+            style={styles.floatingTargetedSparkBtn}
+            activeOpacity={0.85}
+            onPress={(e) => {
+              e.stopPropagation();
+              hapticFeedback.light();
+              onSparkNote &&
+                onSparkNote(
+                  item,
+                  'PHOTO',
+                  'photo_0',
+                  `Photo of ${item.displayName}`,
+                  typeof item.photos?.[0] === 'string'
+                    ? normalizeImageUrl(item.photos[0])
+                    : item.photos?.[0] || item.photo1
+                );
+            }}
+            accessibilityLabel={`Send Targeted Spark on Photo`}>
+            <Text style={styles.floatingTargetedSparkIcon}>⚡</Text>
+            <Text style={styles.floatingTargetedSparkText}>Comment</Text>
+          </TouchableOpacity>
 
           {/* Bottom Card Scrim / Quick Profile Header */}
           <View style={styles.photoBottomScrim}>
@@ -1518,6 +1588,68 @@ function SwipeableCandidateCard({
               💼 {item.occupation || item.job || 'Product Designer'}{item.company ? ` @ ${item.company}` : ''}
               {(item.education || item.institute) ? ` • 🎓 ${item.education || 'Graduate'}` : ''}
             </Text>
+
+            {/* Verified Work / Alumni Domain Pill & Friend Vouch Teaser */}
+            {(item.verifiedOrgName || (Array.isArray(item.friendVouches) && item.friendVouches.length > 0)) && (
+              <View style={styles.trustBadgesStrip}>
+                {item.verifiedOrgName && (
+                  <View style={styles.orgVerifiedPill}>
+                    <Text style={styles.orgVerifiedText} numberOfLines={1}>
+                      {item.verifiedOrgType === 'ALUMNI' ? `🎓 ${item.verifiedOrgName} Alumni ✓` : `🏢 Verified @ ${item.verifiedOrgName} ✓`}
+                    </Text>
+                  </View>
+                )}
+                {Array.isArray(item.friendVouches) && item.friendVouches.length > 0 && (
+                  <View style={styles.friendVouchMiniPill}>
+                    <Text style={styles.friendVouchMiniText} numberOfLines={1}>
+                      💬 {item.friendVouches[0].vouchTag} • by {item.friendVouches[0].authorName}
+                    </Text>
+                  </View>
+                )}
+              </View>
+            )}
+
+            {/* Row 3.5: Personality & Chemistry Badges (Boo-Style) */}
+            <View style={styles.personalityCardRow}>
+              {getCandidatePersonalityBadges(item).slice(0, 3).map((badge) => (
+                <View key={badge.id} style={styles.personalityCardChip}>
+                  <Text style={styles.personalityCardChipEmoji}>{badge.emoji}</Text>
+                  <Text style={styles.personalityCardChipText} numberOfLines={1}>{badge.label}</Text>
+                </View>
+              ))}
+            </View>
+
+            {/* Row 3.8: Profile Prompt Teaser (Hinge-Style) */}
+            {Boolean(item.profilePromptAnswer) && (
+              <TouchableOpacity
+                style={styles.cardPromptBox}
+                activeOpacity={0.85}
+                onPress={(e) => {
+                  e.stopPropagation();
+                  hapticFeedback.light();
+                  onSparkNote &&
+                    onSparkNote(
+                      item,
+                      'PROMPT',
+                      'profile_prompt',
+                      item.profilePromptQuestion || 'Profile Prompt',
+                      undefined,
+                      item.profilePromptAnswer
+                    );
+                }}>
+                <View style={styles.cardPromptHeader}>
+                  <Text style={styles.cardPromptTitle} numberOfLines={1}>
+                    🗣️ {item.profilePromptQuestion || 'The key to my heart is...'}
+                  </Text>
+                  <View style={styles.cardPromptSparkBadge}>
+                    <Text style={styles.cardPromptSparkText}>⚡ Comment</Text>
+                  </View>
+                </View>
+                <Text style={styles.cardPromptAnswer} numberOfLines={2}>
+                  "{item.profilePromptAnswer}"
+                </Text>
+              </TouchableOpacity>
+            )}
 
             {/* Row 4: Lifestyle Indicators Row with Contextual 1-Tap Reflection */}
             <View style={styles.lifestyleRow}>
@@ -1735,10 +1867,12 @@ function SwipeableCandidateCard({
         onLike={(cand) => handleAction(cand, 'LIKE')}
         onPass={(cand) => handleAction(cand, 'PASS')}
         onSendChai={(cand) => handleSendCuttingChai(cand)}
-        onSparkNote={(cand) => handleOpenSparkNote(cand)}
+        onSparkNote={(cand, ctxType, ctxTargetId, ctxTitle, prevUrl, pText) =>
+          handleOpenSparkNote(cand, ctxType, ctxTargetId, ctxTitle, prevUrl, pText)
+        }
         onOpenDetails={(cand) => handleOpenProfile(cand)}
         onRewind={handleRewind}
-        canRewind={swipedHistory.length > 0}
+        canRewind={swipedHistory.length > 0 || (userProfile?.rewindsBalance ?? 0) > 0 || Boolean(userProfile?.hasActivePass)}
         canLike={canLike}
         hasFreeSparkNote={isFreeSparkAvailable}
         userProfile={userProfile}
@@ -1820,15 +1954,51 @@ function SwipeableCandidateCard({
             )}
           </TouchableOpacity>
 
-          {/* Boost Button (Gated by ENABLE_STORE feature flag for Google Play compliance) */}
+          {/* Boost Button (Activate Spotlight Boost directly if credits available, else open VibeStore) */}
           {FEATURE_FLAGS.ENABLE_STORE && (
             <TouchableOpacity
-              style={[styles.boostButton, isCompactScreen && styles.compactHeaderBtn]}
+              style={[
+                styles.boostButton,
+                userProfile?.isBoostActive && { backgroundColor: 'rgba(245, 158, 11, 0.25)', borderColor: '#F59E0B', borderWidth: 1 },
+                isCompactScreen && styles.compactHeaderBtn,
+              ]}
               activeOpacity={0.8}
-              onPress={() => router.push('/(tabs)/store')}
+              onPress={async () => {
+                hapticFeedback.medium();
+                if (userProfile?.isBoostActive) {
+                  showToast('⚡ Your 30-Min Spotlight Boost is already active!');
+                  return;
+                }
+                if ((userProfile?.boostsBalance ?? 0) > 0) {
+                  const res = await api.activateBoost();
+                  if (res.success) {
+                    setUserProfile((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            isBoostActive: true,
+                            boostExpiry: res.boostExpiry,
+                            boostsBalance: res.boostsBalance ?? Math.max(0, (prev.boostsBalance || 1) - 1),
+                          }
+                        : prev
+                    );
+                    showToast(res.message || '⚡ 30-Min Spotlight Boost activated!');
+                    return;
+                  }
+                }
+                router.push('/(tabs)/store');
+              }}
               accessibilityLabel="Boost Profile">
               <Text style={[styles.boostButtonText, isCompactScreen && { fontSize: 10 }]}>
-                {isTinyScreen ? '⚡' : '⚡ Boost'}
+                {userProfile?.isBoostActive
+                  ? isTinyScreen
+                    ? '🔥'
+                    : '🔥 Boosted'
+                  : isTinyScreen
+                  ? '⚡'
+                  : (userProfile?.boostsBalance ?? 0) > 0
+                  ? `⚡ Boost (${userProfile?.boostsBalance})`
+                  : '⚡ Boost'}
               </Text>
             </TouchableOpacity>
           )}
@@ -2290,7 +2460,7 @@ function SwipeableCandidateCard({
           setSelectedCandidate(null);
           handleRewind();
         }}
-        canRewind={swipedHistory.length > 0}
+        canRewind={swipedHistory.length > 0 || (userProfile?.rewindsBalance ?? 0) > 0 || Boolean(userProfile?.hasActivePass)}
         onPass={() => {
           if (selectedCandidate) handleAction(selectedCandidate, 'PASS');
           setShowFullProfileModal(false);
@@ -2851,6 +3021,45 @@ const baseStyles = StyleSheet.create({
     width: '100%',
     height: '100%',
   },
+  discreetCardOverlay: {
+    position: 'absolute',
+    top: '32%',
+    left: 20,
+    right: 20,
+    backgroundColor: 'rgba(15, 23, 42, 0.82)',
+    borderRadius: 20,
+    paddingVertical: 18,
+    paddingHorizontal: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.15)',
+    zIndex: 15,
+  },
+  discreetIconBadge: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: 'rgba(244, 63, 94, 0.2)',
+    borderWidth: 1,
+    borderColor: 'rgba(244, 63, 94, 0.4)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 8,
+  },
+  discreetCardTitle: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '800',
+    letterSpacing: 0.3,
+  },
+  discreetCardSub: {
+    color: '#94A3B8',
+    fontSize: 12,
+    fontWeight: '500',
+    marginTop: 4,
+    textAlign: 'center',
+  },
   photoTopRow: {
     position: 'absolute',
     top: 12,
@@ -3038,6 +3247,33 @@ const baseStyles = StyleSheet.create({
     fontWeight: '700',
     marginTop: 2,
   },
+  personalityCardRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+    marginTop: 6,
+    marginBottom: 2,
+  },
+  personalityCardChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(139, 92, 246, 0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(167, 139, 250, 0.35)',
+    paddingHorizontal: 8,
+    paddingVertical: 3.5,
+    borderRadius: 8,
+    gap: 4,
+    maxWidth: 160,
+  },
+  personalityCardChipEmoji: {
+    fontSize: 10,
+  },
+  personalityCardChipText: {
+    color: '#DDD6FE',
+    fontSize: 10,
+    fontWeight: '700',
+  },
   lifestyleRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -3063,6 +3299,76 @@ const baseStyles = StyleSheet.create({
     lineHeight: 15,
     fontStyle: 'italic',
     marginTop: 5,
+  },
+  floatingTargetedSparkBtn: {
+    position: 'absolute',
+    top: 50,
+    right: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(225, 29, 72, 0.92)',
+    paddingHorizontal: 11,
+    paddingVertical: 5.5,
+    borderRadius: 18,
+    gap: 4,
+    shadowColor: '#E11D48',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.4,
+    shadowRadius: 6,
+    elevation: 6,
+    zIndex: 15,
+  },
+  floatingTargetedSparkIcon: {
+    fontSize: 12,
+    color: '#FFFFFF',
+  },
+  floatingTargetedSparkText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 0.3,
+  },
+  cardPromptBox: {
+    backgroundColor: 'rgba(15, 23, 42, 0.88)',
+    borderLeftWidth: 3,
+    borderLeftColor: '#F43F5E',
+    borderRadius: 12,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    marginTop: 6,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  cardPromptHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 3,
+  },
+  cardPromptTitle: {
+    color: '#F43F5E',
+    fontSize: 10,
+    fontWeight: '800',
+    flex: 1,
+    marginRight: 6,
+    textTransform: 'uppercase',
+  },
+  cardPromptSparkBadge: {
+    backgroundColor: 'rgba(244, 63, 94, 0.25)',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 8,
+  },
+  cardPromptSparkText: {
+    color: '#FDA4AF',
+    fontSize: 9,
+    fontWeight: '800',
+  },
+  cardPromptAnswer: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '600',
+    fontStyle: 'italic',
   },
   tapForMoreHint: {
     color: '#E94057',
@@ -3815,5 +4121,39 @@ const baseStyles = StyleSheet.create({
     color: '#08080E',
     fontSize: 11,
     fontWeight: '800',
+  },
+  trustBadgesStrip: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+    marginTop: 4,
+    marginBottom: 4,
+  },
+  orgVerifiedPill: {
+    backgroundColor: 'rgba(59, 130, 246, 0.22)',
+    borderWidth: 1,
+    borderColor: 'rgba(96, 165, 250, 0.5)',
+    borderRadius: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  orgVerifiedText: {
+    color: '#93C5FD',
+    fontSize: 10.5,
+    fontWeight: '800',
+  },
+  friendVouchMiniPill: {
+    backgroundColor: 'rgba(16, 185, 129, 0.18)',
+    borderWidth: 1,
+    borderColor: 'rgba(52, 211, 153, 0.45)',
+    borderRadius: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    maxWidth: '100%',
+  },
+  friendVouchMiniText: {
+    color: '#6EE7B7',
+    fontSize: 10.5,
+    fontWeight: '700',
   },
 });

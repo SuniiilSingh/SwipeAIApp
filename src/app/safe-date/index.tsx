@@ -2,16 +2,18 @@ import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
-  Image,
   KeyboardAvoidingView,
   Platform,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
   TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import * as Clipboard from 'expo-clipboard';
+import { Image as ExpoImage } from 'expo-image';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -31,13 +33,58 @@ export default function SafeDateScreen() {
   const [guardianName, setGuardianName] = useState<string>('');
   const [isPickingContact, setIsPickingContact] = useState(false);
   const [activeSosUrl, setActiveSosUrl] = useState<string | null>(null);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [activeSosStatus, setActiveSosStatus] = useState<string>('ACTIVE');
+  const [activeExpiresAt, setActiveExpiresAt] = useState<string | null>(null);
+  const [activeCafeName, setActiveCafeName] = useState<string | null>(null);
+  const [activeCoupon, setActiveCoupon] = useState<string | null>(null);
+  const [durationMinutes, setDurationMinutes] = useState<30 | 60 | 90>(60);
+  const [remainingSecs, setRemainingSecs] = useState<number>(0);
+  const [sosActionLoading, setSosActionLoading] = useState(false);
 
   const [userCity, setUserCity] = useState<string>('');
 
   useEffect(() => {
     loadSpots();
     loadSavedEmergencyContact();
+    loadActiveSession();
   }, []);
+
+  useEffect(() => {
+    if (!activeExpiresAt || activeSosStatus === 'SAFE') {
+      setRemainingSecs(0);
+      return;
+    }
+    const tick = () => {
+      const diff = Math.max(0, Math.floor((new Date(activeExpiresAt).getTime() - Date.now()) / 1000));
+      setRemainingSecs(diff);
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [activeExpiresAt, activeSosStatus]);
+
+  const formatCountdown = (totalSec: number) => {
+    const hrs = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const secs = totalSec % 60;
+    if (hrs > 0) {
+      return `${hrs}h ${mins.toString().padStart(2, '0')}m ${secs.toString().padStart(2, '0')}s`;
+    }
+    return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+  };
+
+  const loadActiveSession = async () => {
+    const active = await api.getActiveSos();
+    if (active && active.trackingUrl) {
+      setActiveSessionId(active.trackingSessionId);
+      setActiveSosUrl(active.trackingUrl);
+      setActiveSosStatus(active.status || 'ACTIVE');
+      setActiveExpiresAt(active.expiresAt || null);
+      setActiveCafeName(active.cafeName || null);
+      setActiveCoupon(active.discountCoupon || null);
+    }
+  };
 
   const loadSavedEmergencyContact = async () => {
     try {
@@ -140,11 +187,74 @@ export default function SafeDateScreen() {
       return;
     }
 
-    const res = await api.startSos(selectedSpot.id, undefined, [emergencyContact]);
+    const res = await api.startSos(
+      selectedSpot.id,
+      undefined,
+      [emergencyContact],
+      durationMinutes,
+      guardianName || undefined
+    );
+    setActiveSessionId(res.trackingSessionId);
     setActiveSosUrl(res.trackingUrl);
+    setActiveSosStatus(res.status || 'ACTIVE');
+    setActiveExpiresAt(res.expiresAt || new Date(Date.now() + durationMinutes * 60000).toISOString());
+    setActiveCafeName(res.cafeName || selectedSpot.name);
+    setActiveCoupon(res.discountCoupon || selectedSpot.couponCode);
+    hapticFeedback.success();
     Alert.alert(
-      '🛡️ Safe Date Mode Activated',
-      `Live check-in at ${selectedSpot.name} is active.\n\nDynamic SOS link: ${res.trackingUrl}\nShared with: ${guardianName ? `${guardianName} (${emergencyContact})` : emergencyContact}\n15% discount code applied: ${res.discountCoupon}`
+      '🛡️ Safe Date Check-In Active',
+      `Live ${durationMinutes}-min safety timer started at ${selectedSpot.name}.\n\nGuardian link: ${res.trackingUrl}\nShared with: ${guardianName ? `${guardianName} (${emergencyContact})` : emergencyContact}\nDiscount coupon: ${res.discountCoupon || selectedSpot.couponCode}`
+    );
+  };
+
+  const handleMarkSafe = async () => {
+    setSosActionLoading(true);
+    try {
+      if (activeSessionId) {
+        await api.markSafeDateSafe(activeSessionId);
+      }
+      setActiveSosUrl(null);
+      setActiveSessionId(null);
+      setActiveExpiresAt(null);
+      setActiveSosStatus('SAFE');
+      hapticFeedback.success();
+      Alert.alert('✅ Glad You Are Safe!', 'Your SafeDate check-in session has been marked SAFE.');
+    } finally {
+      setSosActionLoading(false);
+    }
+  };
+
+  const handleTriggerPanic = () => {
+    Alert.alert(
+      '🚨 Trigger Emergency SOS Alert?',
+      'This will immediately mark your Guardian Tracker Page as SOS TRIGGERED and notify your trusted contacts.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: '🚨 TRIGGER SOS',
+          style: 'destructive',
+          onPress: async () => {
+            setSosActionLoading(true);
+            try {
+              if (activeSessionId) {
+                const updated = await api.triggerSafeDatePanic(activeSessionId);
+                if (updated?.status) setActiveSosStatus(updated.status);
+                else setActiveSosStatus('SOS_TRIGGERED');
+              } else {
+                setActiveSosStatus('SOS_TRIGGERED');
+              }
+              hapticFeedback.warning();
+              if (activeSosUrl) {
+                Share.share({
+                  message: `🚨 SOS ALERT from Blunderr SafeDate! Track my live check-in status & venue (${activeCafeName || 'Safe Spot'}): ${activeSosUrl}`,
+                }).catch(() => {});
+              }
+            } finally {
+              setSosActionLoading(false);
+            }
+          },
+        },
+      ]
     );
   };
 
@@ -171,15 +281,49 @@ export default function SafeDateScreen() {
 
         {/* ACTIVE SOS STATUS BANNER */}
         {activeSosUrl && (
-          <View style={styles.sosLiveCard}>
-            <Text style={styles.sosLiveTitle}>🟢 Live SOS Session Active</Text>
+          <View style={[styles.sosLiveCard, activeSosStatus === 'SOS_TRIGGERED' && styles.sosPanicCard]}>
+            <View style={styles.sosBannerTopRow}>
+              <Text style={[styles.sosLiveTitle, activeSosStatus === 'SOS_TRIGGERED' && { color: '#FCA5A5' }]}>
+                {activeSosStatus === 'SOS_TRIGGERED' ? '🚨 EMERGENCY SOS TRIGGERED' : '🟢 SafeDate Timer Active'}
+              </Text>
+              <View style={styles.sosCountdownBadge}>
+                <Text style={styles.sosCountdownText}>
+                  {activeSosStatus === 'SOS_TRIGGERED' ? 'SOS ACTIVE' : `⏳ ${formatCountdown(remainingSecs)}`}
+                </Text>
+              </View>
+            </View>
             <Text style={styles.sosLiveDesc}>
-              Location and meeting details are continuously shared with your emergency contacts.
+              {activeCafeName ? `📍 ${activeCafeName}` : 'SafeDate Check-in'}
+              {activeCoupon ? ` • 🎟️ Code: ${activeCoupon}` : ''}
             </Text>
-            <Text style={styles.sosLiveLink}>{activeSosUrl}</Text>
-            <TouchableOpacity style={styles.endSosBtn} onPress={() => setActiveSosUrl(null)}>
-              <Text style={styles.endSosBtnText}>End Safe Date Session</Text>
+            <TouchableOpacity
+              activeOpacity={0.75}
+              onPress={async () => {
+                await Clipboard.setStringAsync(activeSosUrl);
+                hapticFeedback.light();
+                Alert.alert('Link Copied', 'Live guardian tracking link copied to clipboard.');
+              }}>
+              <Text style={styles.sosLiveLink}>{activeSosUrl} (Tap to copy)</Text>
             </TouchableOpacity>
+            <View style={styles.sosBtnGrid}>
+              <TouchableOpacity
+                style={styles.sosShareBtn}
+                onPress={() =>
+                  Share.share({
+                    message: `🛡️ Track my live SafeDate check-in on Blunderr (${activeCafeName || 'Safe Cafe'}): ${activeSosUrl}`,
+                  }).catch(() => {})
+                }>
+                <Text style={styles.endSosBtnText}>📤 Share Link</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.endSosBtn} onPress={handleMarkSafe} disabled={sosActionLoading}>
+                <Text style={styles.endSosBtnText}>✅ I&apos;m Safe</Text>
+              </TouchableOpacity>
+              {activeSosStatus !== 'SOS_TRIGGERED' && (
+                <TouchableOpacity style={styles.panicSosBtn} onPress={handleTriggerPanic} disabled={sosActionLoading}>
+                  <Text style={styles.endSosBtnText}>🚨 SOS</Text>
+                </TouchableOpacity>
+              )}
+            </View>
           </View>
         )}
 
@@ -238,7 +382,12 @@ export default function SafeDateScreen() {
                   style={[styles.spotCard, isSelected && styles.spotCardActive]}
                   onPress={() => setSelectedSpot(spot)}>
                   {spot.photoUrl && (
-                    <Image source={{ uri: spot.photoUrl }} style={styles.spotPhoto} resizeMode="cover" />
+                    <ExpoImage
+                      source={{ uri: spot.photoUrl }}
+                      style={styles.spotPhoto}
+                      contentFit="cover"
+                      transition={200}
+                    />
                   )}
                   <View style={styles.spotInfo}>
                     <View style={styles.spotBadgeRow}>
@@ -265,12 +414,34 @@ export default function SafeDateScreen() {
           </View>
         )}
 
-        {/* START CHECK-IN BUTTON */}
+        {/* START CHECK-IN BUTTON + DURATION PICKER */}
         {selectedSpot && !activeSosUrl && (
-          <TouchableOpacity style={styles.activateBtn} onPress={handleStartSos}>
-            <Text style={styles.activateBtnText}>Check-in at {selectedSpot.brand} & Start SOS 🛡️</Text>
-            <Text style={styles.activateBtnSub}>Applies 15% discount code & alerts emergency contacts</Text>
-          </TouchableOpacity>
+          <View style={{ marginTop: 14 }}>
+            <Text style={styles.sectionHeading}>⏱️ Check-In Auto-SOS Timer</Text>
+            <View style={styles.durationRow}>
+              {([30, 60, 90] as const).map((mins) => (
+                <TouchableOpacity
+                  key={mins}
+                  style={[styles.durationChip, durationMinutes === mins && styles.durationChipActive]}
+                  onPress={() => {
+                    hapticFeedback.light();
+                    setDurationMinutes(mins);
+                  }}>
+                  <Text style={[styles.durationChipText, durationMinutes === mins && styles.durationChipTextActive]}>
+                    {mins} mins
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+            <TouchableOpacity style={styles.activateBtn} onPress={handleStartSos}>
+              <Text style={styles.activateBtnText}>
+                Start {durationMinutes}m Check-in at {selectedSpot.brand} 🛡️
+              </Text>
+              <Text style={styles.activateBtnSub}>
+                Live guardian tracker + {selectedSpot.discountPercent}% cafe code ({selectedSpot.couponCode})
+              </Text>
+            </TouchableOpacity>
+          </View>
         )}
 
         <View style={{ height: 40 }} />
@@ -342,11 +513,11 @@ const baseStyles = StyleSheet.create({
     textDecorationLine: 'underline',
   },
   endSosBtn: {
+    flex: 1,
     backgroundColor: '#2E7D32',
     borderRadius: 10,
-    paddingVertical: 8,
+    paddingVertical: 9,
     alignItems: 'center',
-    marginTop: 6,
   },
   endSosBtnText: {
     color: '#ffffff',
@@ -500,5 +671,71 @@ const baseStyles = StyleSheet.create({
     color: 'rgba(255,255,255,0.85)',
     fontSize: 11,
     marginTop: 2,
+  },
+  sosPanicCard: {
+    backgroundColor: 'rgba(220, 38, 38, 0.2)',
+    borderColor: '#EF4444',
+  },
+  sosBannerTopRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 8,
+  },
+  sosCountdownBadge: {
+    backgroundColor: 'rgba(0,0,0,0.45)',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 10,
+  },
+  sosCountdownText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '900',
+  },
+  sosBtnGrid: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 8,
+  },
+  sosShareBtn: {
+    flex: 1,
+    backgroundColor: '#2563EB',
+    borderRadius: 10,
+    paddingVertical: 9,
+    alignItems: 'center',
+  },
+  panicSosBtn: {
+    flex: 0.8,
+    backgroundColor: '#DC2626',
+    borderRadius: 10,
+    paddingVertical: 9,
+    alignItems: 'center',
+  },
+  durationRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginBottom: 4,
+  },
+  durationChip: {
+    flex: 1,
+    backgroundColor: '#181920',
+    borderWidth: 1,
+    borderColor: '#262934',
+    borderRadius: 12,
+    paddingVertical: 10,
+    alignItems: 'center',
+  },
+  durationChipActive: {
+    backgroundColor: 'rgba(76, 175, 80, 0.2)',
+    borderColor: '#4CAF50',
+  },
+  durationChipText: {
+    color: '#9CA3AF',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  durationChipTextActive: {
+    color: '#4CAF50',
   },
 });

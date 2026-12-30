@@ -12,6 +12,7 @@ import {
 } from 'react-native';
 import { Image as ExpoImage } from 'expo-image';
 import { CandidateCard, ContextType, SparkNoteQuota } from '@/types';
+import { api } from '@/services/api';
 import { hapticFeedback } from '@/utils/haptics';
 
 interface SparkNoteModalProps {
@@ -46,13 +47,22 @@ export default function SparkNoteModal({
   onSubmit,
 }: SparkNoteModalProps) {
   const [noteText, setNoteText] = useState('');
+  const [contextOpeners, setContextOpeners] = useState<string[]>([]);
 
-  // Reset text when modal becomes visible
+  // Reset text & load ₹0-cost personalized Hinglish/Context openers when modal becomes visible
   React.useEffect(() => {
     if (visible) {
       setNoteText('');
+      setContextOpeners([]);
+      if (candidate?.userId) {
+        api.getDiscoveryOpeners(candidate.userId)
+          .then((list) => {
+            if (Array.isArray(list) && list.length > 0) setContextOpeners(list);
+          })
+          .catch(() => {});
+      }
     }
-  }, [visible]);
+  }, [visible, candidate?.userId]);
 
   if (!candidate) return null;
 
@@ -129,14 +139,16 @@ export default function SparkNoteModal({
             </View>
           </View>
 
-          {/* Quick Icebreakers Carousel */}
+          {/* Quick Icebreakers Carousel (Zero-Cost Personalized Hinglish + Profile Context) */}
           <View style={styles.startersWrap}>
-            <Text style={styles.startersLabel}>Quick Starters:</Text>
+            <Text style={styles.startersLabel}>
+              {contextOpeners.length > 0 ? '🎭 Wingman Context Openers (1-Tap):' : 'Quick Starters:'}
+            </Text>
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
               contentContainerStyle={styles.startersScroll}>
-              {QUICK_STARTERS.map((s, idx) => (
+              {(contextOpeners.length > 0 ? [...contextOpeners, ...QUICK_STARTERS] : QUICK_STARTERS).map((s, idx) => (
                 <TouchableOpacity
                   key={idx}
                   style={styles.starterChip}

@@ -1550,13 +1550,16 @@ export default function OnboardingDecksScreen() {
       (async () => {
         try {
           const uploadedUrl = await api.uploadImage(capturedUri, capturedBase64);
-          const finalSelfie = uploadedUrl || capturedUri;
-          if (uploadedUrl) {
+          if (uploadedUrl && uploadedUrl.startsWith('http')) {
             setSelfieUrl(uploadedUrl);
             formDataRef.current.selfieUrl = uploadedUrl;
             saveDraftLocally(1);
+            await api.submitSelfieAsync(uploadedUrl);
+          } else if (capturedBase64 && capturedBase64.length > 200) {
+            await api.submitSelfieAsync(`data:image/jpeg;base64,${capturedBase64}`);
+          } else {
+            console.warn('Skipping submitSelfieAsync: upload failed and no base64 payload available');
           }
-          await api.submitSelfieAsync(finalSelfie);
         } catch (e) {
           console.warn('Async selfie background upload warning:', e);
         }
@@ -1645,10 +1648,12 @@ export default function OnboardingDecksScreen() {
           base64: true,
         });
       } else if (source === 'multi') {
-        const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-        if (!permission.granted) {
-          Alert.alert('Permission Needed', 'Please allow photo library access to upload your profile photos.');
-          return;
+        if (Platform.OS !== 'android') {
+          const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+          if (!permission.granted) {
+            Alert.alert('Permission Needed', 'Please allow photo library access to upload your profile photos.');
+            return;
+          }
         }
         result = await ImagePicker.launchImageLibraryAsync({
           mediaTypes: ['images'],
@@ -1658,10 +1663,12 @@ export default function OnboardingDecksScreen() {
           base64: true,
         });
       } else {
-        const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-        if (!permission.granted) {
-          Alert.alert('Permission Needed', 'Please allow photo library access to upload your profile photos.');
-          return;
+        if (Platform.OS !== 'android') {
+          const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+          if (!permission.granted) {
+            Alert.alert('Permission Needed', 'Please allow photo library access to upload your profile photos.');
+            return;
+          }
         }
         result = await ImagePicker.launchImageLibraryAsync({
           mediaTypes: ['images'],

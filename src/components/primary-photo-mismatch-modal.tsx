@@ -39,13 +39,15 @@ export default function PrimaryPhotoMismatchModal({
   const handlePickNewPrimaryPhoto = async () => {
     try {
       hapticFeedback.medium();
-      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!permission.granted) {
-        Alert.alert(
-          'Permission Required',
-          'Camera roll access is needed to upload your verified primary portrait.'
-        );
-        return;
+      if (Platform.OS !== 'android') {
+        const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        if (!permission.granted) {
+          Alert.alert(
+            'Permission Required',
+            'Camera roll access is needed to upload your verified primary portrait.'
+          );
+          return;
+        }
       }
 
       const result = await ImagePicker.launchImageLibraryAsync({
@@ -61,18 +63,18 @@ export default function PrimaryPhotoMismatchModal({
       }
 
       const asset = result.assets[0];
-      const imagePayload = asset.base64 ? `data:image/jpeg;base64,${asset.base64}` : asset.uri;
-
       setIsUploading(true);
       hapticFeedback.selection();
 
-      // Upload image to server
+      // Upload image to R2 first (never send raw base64 or overwrite photos 2-6)
       const uploadedUrl = await api.uploadImage(asset.uri, asset.base64);
-      const finalUrl = uploadedUrl || imagePayload;
+      if (!uploadedUrl || !uploadedUrl.startsWith('http')) {
+        throw new Error('Could not upload primary portrait. Please check your connection and try again.');
+      }
 
-      // Update profile with new photo1
+      // Update ONLY slot 1 (photo1) so photos 2-6 remain intact
       await api.updateMyProfile({
-        photos: [finalUrl],
+        photo1: uploadedUrl,
       });
 
       setIsUploading(false);
@@ -104,14 +106,21 @@ export default function PrimaryPhotoMismatchModal({
     setShowCameraScanner(true);
   };
 
-  const handleCameraSuccess = async (score: number, centerPhotoUri?: string) => {
+  const handleCameraSuccess = async (
+    _score: number,
+    _centerPhotoUri?: string,
+    centerPhotoBase64?: string,
+    verifiedSelfieUrl?: string
+  ) => {
     setShowCameraScanner(false);
     onClose();
     livenessRecovery.markResolved();
     hapticFeedback.success();
 
-    if (centerPhotoUri) {
-      api.submitSelfieAsync(centerPhotoUri).catch(() => {});
+    if (!verifiedSelfieUrl && centerPhotoBase64 && centerPhotoBase64.length > 200) {
+      api.submitSelfieAsync(`data:image/jpeg;base64,${centerPhotoBase64}`).catch(() => {});
+    } else {
+      api.getMyProfile().catch(() => {});
     }
 
     if (onPhotoUploaded) {

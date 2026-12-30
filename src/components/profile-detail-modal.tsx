@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -20,6 +20,8 @@ import { FEATURE_FLAGS } from '@/config/features';
 import { playAudibleVoiceNote, stopAudibleVoiceNote } from '@/utils/audioPlayer';
 import CosmicKundaliModal from '@/components/cosmic-kundali-modal';
 import ScheduledDateCardModal from '@/components/scheduled-date-card-modal';
+import PersonalityInsightModal from '@/components/personality-insight-modal';
+import { getCandidatePersonalityBadges, getChemistryInsight, ChemistryInsight } from '@/utils/personality';
 import { DateProposalData } from '@/components/date-proposal-bubble';
 import { hapticFeedback } from '@/utils/haptics';
 import { api, normalizeImageUrl } from '@/services/api';
@@ -111,6 +113,9 @@ export default function ProfileDetailModal({
   const [blockReason, setBlockReason] = useState('Not interested / No chemistry');
   const [blockRemarks, setBlockRemarks] = useState('');
   const [blocking, setBlocking] = useState(false);
+
+  const [activeInsight, setActiveInsight] = useState<ChemistryInsight | null>(null);
+  const personalityBadges = useMemo(() => (candidate ? getCandidatePersonalityBadges(candidate) : []), [candidate]);
 
   // Contextual Tag Reflection (Flow 4)
   const [reflectionToast, setReflectionToast] = useState<string | null>(null);
@@ -301,10 +306,42 @@ export default function ProfileDetailModal({
                     transition={200}
                     cachePolicy="memory-disk"
                     priority="high"
+                    blurRadius={candidate.isDiscreetMode ? 26 : undefined}
                   />
+                  {candidate.isDiscreetMode && (
+                    <View style={styles.discreetDetailOverlay} pointerEvents="none">
+                      <View style={styles.discreetDetailIconWrap}>
+                        <Text style={{ fontSize: 24 }}>🔒</Text>
+                      </View>
+                      <Text style={styles.discreetDetailTitle}>Discreet Profile</Text>
+                      <Text style={styles.discreetDetailSub}>
+                        Photos unlock automatically when both of you Spark.
+                      </Text>
+                    </View>
+                  )}
                   <Text style={styles.watermarkOverlay}>
                     BlunderR • ID {candidate.userId.substring(0, 6)} • Photo {idx + 1}/{photos.length}
                   </Text>
+
+                  {/* Targeted Photo Spark Button (Hinge-Style) */}
+                  {onComment && (
+                    <TouchableOpacity
+                      style={styles.targetedPhotoSparkBtn}
+                      activeOpacity={0.85}
+                      onPress={() => {
+                        hapticFeedback.light();
+                        onComment(
+                          'PHOTO',
+                          `photo_${idx}`,
+                          `Photo ${idx + 1} of ${candidate.displayName}`,
+                          photoUrl
+                        );
+                      }}
+                      accessibilityLabel={`Send Targeted Spark on Photo ${idx + 1}`}>
+                      <Text style={styles.targetedPhotoSparkIcon}>⚡</Text>
+                      <Text style={styles.targetedPhotoSparkText}>Spark Photo</Text>
+                    </TouchableOpacity>
+                  )}
                 </View>
               ))}
             </ScrollView>
@@ -412,7 +449,11 @@ export default function ProfileDetailModal({
                 <Text style={styles.careerHeaderTitle}>💼 PROFESSIONAL & ACADEMIC PEDIGREE</Text>
               </View>
               <View style={styles.careerVerifiedBadge}>
-                <Text style={styles.careerVerifiedBadgeText}>✓ VERIFIED</Text>
+                <Text style={styles.careerVerifiedBadgeText}>
+                  {candidate.verifiedOrgName
+                    ? `${candidate.verifiedOrgType === 'ALUMNI' ? '🎓' : '🏢'} VERIFIED @ ${candidate.verifiedOrgName.toUpperCase()}`
+                    : '✓ VERIFIED'}
+                </Text>
               </View>
             </View>
 
@@ -467,6 +508,24 @@ export default function ProfileDetailModal({
               </View>
             ) : null}
           </View>
+
+          {/* 💬 FRIENDS VOUCH TESTIMONIALS */}
+          {Array.isArray(candidate.friendVouches) && candidate.friendVouches.length > 0 && (
+            <View style={styles.vouchCard}>
+              <Text style={styles.vouchCardTitle}>💬 FRIENDS VOUCH FOR {candidate.displayName?.toUpperCase()}</Text>
+              {candidate.friendVouches.slice(0, 3).map((v) => (
+                <View key={v.id} style={styles.vouchItem}>
+                  <View style={styles.vouchTopRow}>
+                    <Text style={styles.vouchAuthor}>{v.authorName} • {v.relationshipTag}</Text>
+                    <View style={styles.vouchPill}>
+                      <Text style={styles.vouchPillText}>{v.vouchTag}</Text>
+                    </View>
+                  </View>
+                  <Text style={styles.vouchQuote}>&ldquo;{v.quote}&rdquo;</Text>
+                </View>
+              ))}
+            </View>
+          )}
 
           {/* 🎙️ 2ND POSITION: Vernacular Voice Note (if candidate has audio) */}
           {Boolean(
@@ -560,6 +619,30 @@ export default function ProfileDetailModal({
               </View>
             </View>
           </TouchableOpacity>
+
+          {/* Personality & Compatibility Badges (Boo-Style) */}
+          <View style={styles.card}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+              <Text style={styles.cardSectionTitle}>🧬 Personality & Chemistry</Text>
+              <Text style={{ color: '#A78BFA', fontSize: 11, fontWeight: '700' }}>Tap for Chemistry Insight</Text>
+            </View>
+            <View style={styles.personalityChipsRow}>
+              {personalityBadges.map((badge) => (
+                <TouchableOpacity
+                  key={badge.id}
+                  style={styles.personalityChip}
+                  activeOpacity={0.75}
+                  onPress={() => {
+                    hapticFeedback.light();
+                    const insight = getChemistryInsight(badge, candidate.displayName);
+                    setActiveInsight(insight);
+                  }}>
+                  <Text style={styles.personalityChipEmoji}>{badge.emoji}</Text>
+                  <Text style={styles.personalityChipText}>{badge.label}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+          </View>
 
           {/* Dating Goal & Orientation */}
           <View style={styles.card}>
@@ -1225,6 +1308,14 @@ export default function ProfileDetailModal({
         candidatePhoto={candidate.photos?.[0]}
         dateData={scheduledDate || null}
       />
+
+      {/* Personality & Chemistry Insight Modal */}
+      <PersonalityInsightModal
+        visible={Boolean(activeInsight)}
+        insight={activeInsight}
+        candidateName={candidate.displayName}
+        onClose={() => setActiveInsight(null)}
+      />
     </Modal>
   );
 }
@@ -1678,6 +1769,59 @@ const baseStyles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '700',
     marginTop: 2,
+  },
+  personalityChipsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginTop: 4,
+  },
+  personalityChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(139, 92, 246, 0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(139, 92, 246, 0.35)',
+    borderRadius: 16,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    gap: 5,
+  },
+  personalityChipEmoji: {
+    fontSize: 13,
+  },
+  personalityChipText: {
+    color: '#E2E8F0',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  targetedPhotoSparkBtn: {
+    position: 'absolute',
+    bottom: 26,
+    right: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(225, 29, 72, 0.92)',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 20,
+    gap: 4,
+    shadowColor: '#E11D48',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.4,
+    shadowRadius: 6,
+    elevation: 6,
+    zIndex: 20,
+  },
+  targetedPhotoSparkIcon: {
+    fontSize: 12,
+    color: '#FFFFFF',
+  },
+  targetedPhotoSparkText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 0.3,
   },
   promptQuoteCard: {
     backgroundColor: '#201A24',
@@ -2404,5 +2548,97 @@ const baseStyles = StyleSheet.create({
     color: '#8E94A5',
     fontSize: 13,
     fontWeight: '600',
+  },
+  discreetDetailOverlay: {
+    position: 'absolute',
+    top: '30%',
+    left: 24,
+    right: 24,
+    backgroundColor: 'rgba(15, 23, 42, 0.85)',
+    borderRadius: 20,
+    paddingVertical: 20,
+    paddingHorizontal: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.15)',
+    zIndex: 15,
+  },
+  discreetDetailIconWrap: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: 'rgba(244, 63, 94, 0.2)',
+    borderWidth: 1,
+    borderColor: 'rgba(244, 63, 94, 0.4)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 8,
+  },
+  discreetDetailTitle: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    fontWeight: '800',
+    letterSpacing: 0.3,
+  },
+  discreetDetailSub: {
+    color: '#94A3B8',
+    fontSize: 12,
+    fontWeight: '500',
+    marginTop: 4,
+    textAlign: 'center',
+  },
+  vouchCard: {
+    backgroundColor: '#131624',
+    borderRadius: 18,
+    padding: 14,
+    marginBottom: 14,
+    borderWidth: 1,
+    borderColor: 'rgba(16, 185, 129, 0.35)',
+  },
+  vouchCardTitle: {
+    color: '#34D399',
+    fontSize: 11,
+    fontWeight: '900',
+    letterSpacing: 0.8,
+    marginBottom: 10,
+  },
+  vouchItem: {
+    backgroundColor: '#0B0D17',
+    borderRadius: 12,
+    padding: 11,
+    marginBottom: 8,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.08)',
+  },
+  vouchTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginBottom: 5,
+  },
+  vouchAuthor: {
+    color: '#94A3B8',
+    fontSize: 11,
+    fontWeight: '700',
+    flex: 1,
+  },
+  vouchPill: {
+    backgroundColor: 'rgba(16, 185, 129, 0.16)',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 8,
+  },
+  vouchPillText: {
+    color: '#6EE7B7',
+    fontSize: 10,
+    fontWeight: '800',
+  },
+  vouchQuote: {
+    color: '#F8FAFC',
+    fontSize: 13,
+    lineHeight: 18,
+    fontStyle: 'italic',
   },
 });

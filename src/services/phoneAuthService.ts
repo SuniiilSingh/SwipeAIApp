@@ -14,6 +14,11 @@ import { api } from '@/services/api';
 import { FIREBASE_CONFIG, isFirebaseConfigured } from '@/config/firebase';
 import { FEATURE_FLAGS } from '@/config/features';
 
+export interface RecaptchaBridge {
+  sendCode: (phoneE164: string) => Promise<string>;
+  verifyCode: (code: string) => Promise<string>;
+}
+
 export interface PhoneAuthSession {
   phoneE164: string;
   provider: 'firebase' | 'secondary' | 'mock';
@@ -25,18 +30,52 @@ export interface PhoneAuthSession {
 
 class PhoneAuthService {
   private activeSession: PhoneAuthSession | null = null;
+  private activeBridge: RecaptchaBridge | null = null;
 
   /**
-   * Dispatches OTP using Firebase Phone Auth as primary, with automatic
-   * fallback to secondary provider if quota is exceeded.
+   * Resets any active session and cached bridge state.
+   */
+  reset(): void {
+    this.activeSession = null;
+    this.activeBridge = null;
+  }
+
+  /**
+   * Dispatches live OTP using Google Identity Platform (Firebase) with reCAPTCHA
+   * or direct API, with automatic fallback to secondary provider if needed.
    */
   async sendOtp(
     phoneE164: string,
-    channel: 'sms' | 'whatsapp' = 'sms'
+    channel: 'sms' | 'whatsapp' = 'sms',
+    recaptchaBridge?: RecaptchaBridge | null
   ): Promise<PhoneAuthSession> {
     const normalizedPhone = api.normalizePhone(phoneE164);
+    if (!api.isValidIndianMobile(normalizedPhone)) {
+      throw new Error('Please enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.');
+    }
+    this.activeBridge = recaptchaBridge || null;
 
-    // Primary: Attempt Firebase Phone Auth for real SMS delivery
+    // 1. Primary: Use reCAPTCHA bridge to send LIVE physical SMS via Google Cloud
+    if (recaptchaBridge && isFirebaseConfigured()) {
+      try {
+        console.log('[PhoneAuth] Requesting Google Live SMS via reCAPTCHA bridge...');
+        const verificationId = await recaptchaBridge.sendCode(normalizedPhone);
+        const session: PhoneAuthSession = {
+          phoneE164: normalizedPhone,
+          provider: 'firebase',
+          sessionInfo: verificationId,
+          message: 'Live OTP sent via Google SMS',
+          isMock: false,
+        };
+        this.activeSession = session;
+        return session;
+      } catch (bridgeErr: any) {
+        console.warn('[PhoneAuth] reCAPTCHA bridge failed:', bridgeErr?.message || bridgeErr);
+        throw bridgeErr;
+      }
+    }
+
+    // 2. Secondary: Direct Identity Toolkit REST call (works for whitelisted numbers)
     if (isFirebaseConfigured()) {
       try {
         const sessionInfo = await this.sendFirebaseSms(normalizedPhone);
@@ -45,13 +84,14 @@ class PhoneAuthService {
           provider: 'firebase',
           sessionInfo,
           message: 'OTP sent via SMS',
+          isMock: false,
         };
         this.activeSession = session;
         return session;
       } catch (fbErr: any) {
-        console.warn('[PhoneAuth] Firebase OTP error, falling back to backend:', fbErr?.message || fbErr);
+        console.warn('[PhoneAuth] Firebase direct OTP error, falling back to backend:', fbErr?.message || fbErr);
 
-        // Graceful fallback to backend OTP dispatch so users are never blocked by Google app verification
+        // Graceful fallback to backend OTP dispatch so users are never blocked
         try {
           const backendResult = await api.sendOtp(normalizedPhone, channel);
           const session: PhoneAuthSession = {
@@ -103,35 +143,36 @@ class PhoneAuthService {
     const normalizedPhone = api.normalizePhone(phoneE164);
     const cleanOtp = otpCode.trim();
 
-    // 1. Firebase verification (Real SMS OTP or Firebase Whitelisted Test Numbers)
+    // 1. Direct Firebase verification (fast, reliable REST API using sessionInfo returned by Google SMS)
     if (this.activeSession?.provider === 'firebase' && this.activeSession.sessionInfo) {
       try {
+        console.log('[PhoneAuth] Verifying code directly with Firebase REST API...');
         const idToken = await this.verifyFirebaseSms(this.activeSession.sessionInfo, cleanOtp);
-        try {
-          return await api.firebaseLogin(idToken, normalizedPhone, extraData);
-        } catch (fbLoginErr: any) {
-          console.log('[PhoneAuth] Fallback to standard verify endpoint:', fbLoginErr?.message);
-          return await api.verifyOtp(
-            normalizedPhone,
-            cleanOtp,
-            extraData?.channel || 'sms',
-            extraData?.latitude,
-            extraData?.longitude,
-            extraData?.city,
-            extraData?.location
-          );
-        }
+        const loginRes = await api.firebaseLogin(idToken, normalizedPhone, extraData);
+        // Clean session immediately so subsequent taps never reuse the consumed session
+        this.activeSession = null;
+        this.activeBridge = null;
+        return loginRes;
       } catch (fbVerifyErr: any) {
-        console.log('[PhoneAuth] Firebase verify failed, trying standard verify endpoint:', fbVerifyErr?.message);
-        return await api.verifyOtp(
-          normalizedPhone,
-          cleanOtp,
-          extraData?.channel || 'sms',
-          extraData?.latitude,
-          extraData?.longitude,
-          extraData?.city,
-          extraData?.location
-        );
+        console.warn('[PhoneAuth] Direct Firebase verify error:', fbVerifyErr?.message || fbVerifyErr);
+        throw new Error('Invalid or expired verification code. Please check your SMS and try again.');
+      }
+    }
+
+    // 2. If active reCAPTCHA bridge exists, verify through bridge
+    if (this.activeBridge) {
+      try {
+        console.log('[PhoneAuth] Verifying code with Google reCAPTCHA bridge...');
+        const idToken = await this.activeBridge.verifyCode(cleanOtp);
+        if (idToken) {
+          const loginRes = await api.firebaseLogin(idToken, normalizedPhone, extraData);
+          this.activeSession = null;
+          this.activeBridge = null;
+          return loginRes;
+        }
+      } catch (bridgeVerifyErr: any) {
+        console.warn('[PhoneAuth] Bridge verification error:', bridgeVerifyErr?.message || bridgeVerifyErr);
+        throw new Error('Invalid or expired verification code. Please check your SMS and try again.');
       }
     }
 

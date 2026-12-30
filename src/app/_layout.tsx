@@ -24,6 +24,11 @@ import {
 import { CallProvider } from '@/context/call-context';
 import { ThemeProvider, useAppTheme } from '@/context/theme-context';
 import { FlexibleUpdateBanner } from '@/components/flexible-update-banner';
+import { ensureLiveKitGlobals } from '@/utils/livekit-globals';
+
+if (Platform.OS !== 'web') {
+  ensureLiveKitGlobals();
+}
 
 function NativeScreenGuard() {
   usePreventScreenCapture();
@@ -49,18 +54,16 @@ function NativeScreenGuard() {
   return null;
 }
 
-export const handleDirectDownload = (url: string) => {
-  if (Platform.OS === 'web' && typeof document !== 'undefined') {
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = '';
-    a.target = '_self';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+export const handleIosSoon = () => {
+  if (Platform.OS === 'web' && typeof window !== 'undefined') {
+    window.alert('BlunderR is launching soon on the Apple App Store! Stay tuned.');
   } else {
-    Linking.openURL(url).catch(() => {});
+    Alert.alert('Launching Soon ', 'BlunderR is launching soon on the Apple App Store! Stay tuned.');
   }
+};
+
+export const handleDirectDownload = (url: string) => {
+  Linking.openURL(url).catch(() => {});
 };
 
 export default function RootLayout() {
@@ -214,9 +217,10 @@ function RootLayoutInner() {
                 onPress={() => Linking.openURL('https://blunderr.in')}
                 activeOpacity={0.8}
                 style={{ alignSelf: 'flex-start', marginBottom: 20 }}>
-                <Text style={webStyles.desktopBrandText}>
-                  Blunder<Text style={webStyles.desktopAccentR}>R</Text>
-                </Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                  <Text style={webStyles.desktopBrandText}>BLUNDER</Text>
+                  <Text style={webStyles.desktopAccentR}>R</Text>
+                </View>
               </TouchableOpacity>
 
               <View style={webStyles.livePill}>
@@ -262,17 +266,17 @@ function RootLayoutInner() {
               <Text style={webStyles.downloadLabel}>Get the Official Mobile App:</Text>
               <View style={webStyles.desktopBtnRow}>
                 <TouchableOpacity
-                  onPress={() => handleDirectDownload('https://blunderr.in/downloads/BlunderR.apk')}
+                  onPress={() => Linking.openURL('https://play.google.com/store/apps/details?id=com.blunderr.dating')}
                   style={webStyles.desktopApkBtn}
                   activeOpacity={0.85}>
-                  <Text style={webStyles.desktopApkBtnText}>🤖 Android APK</Text>
+                  <Text style={webStyles.desktopApkBtnText}>⚡ Google Play</Text>
                 </TouchableOpacity>
 
                 <TouchableOpacity
-                  onPress={() => handleDirectDownload('https://blunderr.in/downloads/BlunderR.ipa')}
+                  onPress={handleIosSoon}
                   style={webStyles.desktopIosBtn}
                   activeOpacity={0.85}>
-                  <Text style={webStyles.desktopIosBtnText}> Apple iOS</Text>
+                  <Text style={webStyles.desktopIosBtnText}> iOS (Soon)</Text>
                 </TouchableOpacity>
               </View>
 
@@ -292,7 +296,7 @@ function RootLayoutInner() {
                   <Text style={webStyles.desktopFooterLinkText}>Privacy</Text>
                 </TouchableOpacity>
                 <Text style={webStyles.desktopFooterDot}>•</Text>
-                <TouchableOpacity onPress={() => Linking.openURL('mailto:admin@blunderr.in')}>
+                <TouchableOpacity onPress={() => Linking.openURL('mailto:support@blunderr.in')}>
                   <Text style={webStyles.desktopFooterLinkText}>Contact</Text>
                 </TouchableOpacity>
               </View>
@@ -329,19 +333,23 @@ function RootLayoutInner() {
           <View style={[webStyles.mobileWrapper, { backgroundColor: colors.background }]}>
             {Platform.OS === 'web' && (
               <View style={webStyles.mobileWebHeader}>
-                <Text style={webStyles.mobileWebTitle}>⚡ BlunderR Web View</Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                  <Text style={webStyles.mobileWebTitle}>⚡ BLUNDER</Text>
+                  <Text style={[webStyles.mobileWebTitle, webStyles.flippedR]}>R</Text>
+                  <Text style={webStyles.mobileWebTitle}> Web View</Text>
+                </View>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                   <TouchableOpacity
-                    onPress={() => handleDirectDownload('https://blunderr.in/downloads/BlunderR.apk')}
+                    onPress={() => Linking.openURL('https://play.google.com/store/apps/details?id=com.blunderr.dating')}
                     style={webStyles.miniHeaderBtnApk}
                     activeOpacity={0.8}>
-                    <Text style={webStyles.miniHeaderBtnText}>🤖 APK</Text>
+                    <Text style={webStyles.miniHeaderBtnText}>⚡ Google Play</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
-                    onPress={() => handleDirectDownload('https://blunderr.in/downloads/BlunderR.ipa')}
+                    onPress={handleIosSoon}
                     style={webStyles.miniHeaderBtnIos}
                     activeOpacity={0.8}>
-                    <Text style={webStyles.miniHeaderBtnText}> iOS</Text>
+                    <Text style={webStyles.miniHeaderBtnText}> iOS (Soon)</Text>
                   </TouchableOpacity>
                 </View>
               </View>
@@ -422,8 +430,21 @@ const webStyles: Record<string, any> = StyleSheet.create({
     letterSpacing: -0.5,
   },
   desktopAccentR: {
-    color: '#F59E0B',
-    fontSize: 38,
+    color: '#FF385C',
+    fontSize: 34,
+    fontWeight: '900',
+    transform: [{ scaleX: -1 }],
+    // @ts-ignore
+    display: Platform.OS === 'web' ? 'inline-block' : undefined,
+    marginLeft: 2,
+  },
+  flippedR: {
+    color: '#FF385C',
+    transform: [{ scaleX: -1 }],
+    // @ts-ignore
+    display: Platform.OS === 'web' ? 'inline-block' : undefined,
+    marginLeft: 1,
+    fontWeight: '900',
   },
   livePill: {
     flexDirection: 'row',

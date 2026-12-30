@@ -21,7 +21,12 @@ const { width } = Dimensions.get('window');
 interface LivenessCameraModalProps {
   visible: boolean;
   onClose: () => void;
-  onSuccess: (score: number, centerPhotoUri?: string) => void;
+  onSuccess: (
+    score: number,
+    centerPhotoUri?: string,
+    centerPhotoBase64?: string,
+    verifiedSelfieUrl?: string
+  ) => void;
 }
 
 export type ChallengeAction = 'SMILE' | 'BLINK';
@@ -185,10 +190,10 @@ export default function LivenessCameraModal({
     startCountdownForStep('CENTER');
   };
 
-  // Fast countdown for guided auto-capture (1s per step - total < 2.5s)
+  // Guided countdown for auto-capture (allows camera AF/AE to settle cleanly)
   const startCountdownForStep = (step: 'CENTER' | 'ACTION') => {
     clearCountdown();
-    let sec = step === 'CENTER' ? 1 : 1;
+    let sec = step === 'CENTER' ? 2 : 2;
     setCountdown(sec);
 
     countdownTimerRef.current = setInterval(() => {
@@ -200,12 +205,17 @@ export default function LivenessCameraModal({
         clearCountdown();
         capturePhotoForStep(step);
       }
-    }, 1000);
+    }, 850);
   };
 
   // Capture photo for the current active step
   const capturePhotoForStep = async (step: 'CENTER' | 'ACTION') => {
     if (!cameraRef.current || isCapturing) return;
+    if (!isCameraReady && Platform.OS !== 'web') {
+      setStatusMessage('Initializing camera focus... please wait a moment');
+      setTimeout(() => startCountdownForStep(step), 400);
+      return;
+    }
 
     clearCountdown();
     setIsCapturing(true);
@@ -213,9 +223,9 @@ export default function LivenessCameraModal({
 
     try {
       const photo = await cameraRef.current.takePictureAsync({
-        quality: 0.35,
+        quality: 0.65,
         base64: true,
-        skipProcessing: true,
+        skipProcessing: false,
       });
 
       if (!photo?.uri) {
@@ -236,9 +246,11 @@ export default function LivenessCameraModal({
         }
       }
 
+      const cleanBase64Value = b64 && b64.length > 200 && !b64.startsWith('file:') ? b64 : null;
+
       if (step === 'CENTER') {
         capturedPhotosRef.current.center = uri;
-        capturedBase64sRef.current.center = b64 || uri;
+        capturedBase64sRef.current.center = cleanBase64Value;
         setCapturedPhotos({ ...capturedPhotosRef.current });
         setCapturedBase64s({ ...capturedBase64sRef.current });
 
@@ -254,7 +266,7 @@ export default function LivenessCameraModal({
         startCountdownForStep('ACTION');
       } else if (step === 'ACTION') {
         capturedPhotosRef.current.action = uri;
-        capturedBase64sRef.current.action = b64 || uri;
+        capturedBase64sRef.current.action = cleanBase64Value;
         setCapturedPhotos({ ...capturedPhotosRef.current });
         setCapturedBase64s({ ...capturedBase64sRef.current });
 
@@ -332,44 +344,55 @@ export default function LivenessCameraModal({
       return;
     }
 
-    // 3. Mark in-progress and allow proceeding immediately to prevent user drop-off
+    // 3. Await real backend biometric anti-spoof & active motion verification synchronously
     const cleanB64 = (val: string | null) =>
-      val && val.length > 200 && !val.startsWith('file:') ? val : undefined;
+      val && val.length > 200 && !val.startsWith('file:') && !val.startsWith('content:') ? val : undefined;
 
     const payloadCenter = cleanB64(base64s.center);
     const payloadAction = cleanB64(base64s.action);
 
-    hapticFeedback.success();
-    setCurrentStep('IN_PROGRESS');
-    currentStepRef.current = 'IN_PROGRESS';
-    setProgressPercent(100);
-    setStatusMessage('✓ 3D Movement Captured! Verification In Progress ⏳');
+    if (!payloadCenter || !payloadAction) {
+      handleMovementFailed('Could not encode camera frames. Please hold steady and try again.');
+      return;
+    }
 
-    // Run backend biometric verification asynchronously in the background
-    api.verifyLiveness(
-      2000,
-      false,
-      payloadCenter,
-      undefined,
-      undefined,
-      payloadAction,
-      selectedChallenge
-    ).then((res) => {
-      console.log('[Liveness] Background 3D verification confirmed:', res?.livenessScore);
-      api.getMyProfile().catch(() => {});
-    }).catch((err) => {
-      console.warn('[Liveness] Background 3D verification notice (non-blocking):', err?.message || err);
-    });
+    setProgressPercent(85);
+    setStatusMessage('Running anti-spoof & 3D biometric verification...');
 
-    // Auto-proceed smoothly after 1.3s to avoid user drop-off
-    if (proceedTimerRef.current) clearTimeout(proceedTimerRef.current);
-    proceedTimerRef.current = setTimeout(() => {
-      if (currentStepRef.current === 'IN_PROGRESS') {
-        hapticFeedback.success();
-        onSuccess(0.96, photos.center || undefined);
-        onClose();
+    try {
+      const res = await api.verifyLiveness(
+        2000,
+        false,
+        payloadCenter,
+        undefined,
+        undefined,
+        payloadAction,
+        selectedChallenge
+      );
+
+      if (!res?.isLiveHuman) {
+        handleMovementFailed(
+          res?.message || 'Could not confirm live 3D presence. Ensure bright light and retry.'
+        );
+        return;
       }
-    }, 1300);
+
+      hapticFeedback.success();
+      setCurrentStep('PASSED');
+      currentStepRef.current = 'PASSED';
+      setProgressPercent(100);
+      setStatusMessage('✓ 3D Biometric Liveness Verified!');
+
+      if (proceedTimerRef.current) clearTimeout(proceedTimerRef.current);
+      proceedTimerRef.current = setTimeout(() => {
+        if (currentStepRef.current === 'PASSED') {
+          onSuccess(res.livenessScore || 0.95, photos.center || undefined, payloadCenter, res.selfieUrl);
+          onClose();
+        }
+      }, 650);
+    } catch (err: any) {
+      handleMovementFailed(err?.message || 'Verification failed due to network timeout. Please retry.');
+    }
   };
 
   const handleProceedNow = () => {
@@ -378,7 +401,11 @@ export default function LivenessCameraModal({
       proceedTimerRef.current = null;
     }
     hapticFeedback.success();
-    onSuccess(0.96, capturedPhotosRef.current.center || undefined);
+    onSuccess(
+      0.95,
+      capturedPhotosRef.current.center || undefined,
+      capturedBase64sRef.current.center || undefined
+    );
     onClose();
   };
 

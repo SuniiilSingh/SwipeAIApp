@@ -14,7 +14,7 @@ import { hapticFeedback } from '@/utils/haptics';
 
 const { width } = Dimensions.get('window');
 
-export type GatingFeatureType = 'SWIPE' | 'SUPER_LIKE' | 'DIRECT_DM' | 'REWIND' | 'REVIVE';
+export type GatingFeatureType = 'SWIPE' | 'SUPER_LIKE' | 'DIRECT_DM' | 'REWIND' | 'REVIVE' | 'MESSAGE_LIMIT';
 
 interface FeatureConfig {
   icon: string;
@@ -27,17 +27,30 @@ interface FeatureConfig {
 
 const FEATURE_CONFIGS: Record<GatingFeatureType, FeatureConfig> = {
   SWIPE: {
-    icon: '⚡',
-    tag: 'OUT OF DAILY SWIPES',
-    title: 'Unlock Unlimited Swipes',
-    subtitle: 'You have exhausted your free daily swipes. Get an active pass for unlimited swipes, likes, and zero daily timeouts!',
+    icon: '❤️',
+    tag: 'OUT OF DAILY LIKES',
+    title: 'Unlock Unlimited Likes',
+    subtitle: 'You have exhausted your free daily limit of 20 likes. To continue liking profiles, unlock BlunderR VIP or a Weekend Pass!',
     perks: [
-      'Unlimited swipes, likes & messages without caps',
-      '100% Unlimited Chat once matched (Always Free)',
-      'See who liked your profile before swiping',
-      'Weekend Pass starts at just ₹99 (Fri - Sun)',
+      'Unlimited likes and swipes without daily timeouts',
+      'See who liked your profile before matching',
+      'Priority spotlight placement in candidate pools',
+      'Weekend Pass starts at just ₹79 (Fri - Sun)',
     ],
-    ctaText: 'Buy Subscription • From ₹99 →',
+    ctaText: 'Buy Premium • From ₹79 →',
+  },
+  MESSAGE_LIMIT: {
+    icon: '💬',
+    tag: 'OUT OF DAILY MESSAGES',
+    title: 'Daily Message Limit Reached',
+    subtitle: 'You have exhausted your free daily limit of 20 messages. To keep chatting without limits, unlock BlunderR VIP or a Weekend Pass!',
+    perks: [
+      '100% Unlimited messages with all your matches',
+      'Send voice notes, date proposals & photos',
+      'Zero daily messaging caps or delays',
+      'Weekend Pass starts at just ₹79 (Fri - Sun)',
+    ],
+    ctaText: 'Buy Premium • From ₹79 →',
   },
   SUPER_LIKE: {
     icon: '⚡',
@@ -168,7 +181,11 @@ export default function SubscriptionGatingModal({
           {/* Trust Guarantees */}
           <View style={styles.guaranteeRow}>
             <Text style={styles.guaranteeText}>
-              🔒 Instant 1-tap activation • DigiLocker verified • UPI & Cards
+              {FEATURE_FLAGS.ENABLE_UPI_PAYMENTS
+                ? '🔒 Instant 1-tap activation • 3D Verified • UPI & Google Play'
+                : Platform.OS === 'ios'
+                ? '🔒 Instant 1-tap activation • Protected by Apple App Store'
+                : '🔒 Instant 1-tap activation • Protected by Google Play Billing'}
             </Text>
           </View>
 

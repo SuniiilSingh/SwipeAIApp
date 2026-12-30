@@ -77,10 +77,11 @@ class LivenessRecoveryManager {
     const cached = api.getCachedProfile();
     if (cached) {
       cached.needsLivenessRetry = false;
-      cached.verificationStatus = 'VERIFIED';
-      cached.faceVerified = true;
-      if (cached.livenessScore < 0.85) {
-        cached.livenessScore = 0.98;
+      if (cached.verificationStatus === 'RETRY_NEEDED') {
+        cached.verificationStatus = 'PENDING';
+      }
+      if (cached.livenessStatus === 'RETRY_NEEDED') {
+        cached.livenessStatus = 'PENDING';
       }
       try {
         AsyncStorage.setItem('@swipeai_user_profile', JSON.stringify(cached)).catch(() => {});

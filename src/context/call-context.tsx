@@ -50,6 +50,11 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   const [callPartnerPhoto, setCallPartnerPhoto] = useState<string | undefined>(undefined);
   const [isVideoCall, setIsVideoCall] = useState(false);
   const [currentCallMatchId, setCurrentCallMatchId] = useState<string | null>(null);
+  const [incomingVoiceClip, setIncomingVoiceClip] = useState<{
+    audioUrl: string;
+    durationSec?: number;
+    ts: number;
+  } | null>(null);
 
   // In-app message notification banner state
   const [inAppBanner, setInAppBanner] = useState<InAppMessageBanner | null>(null);
@@ -143,7 +148,16 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
               setCallStatus('ENDED');
               setCallModalVisible(false);
               setCallingSession(null);
+              setCallStatus('ENDED');
               setCurrentCallMatchId(null);
+              setIncomingVoiceClip(null);
+            } else if (data.type === 'CALL_VOICE_CLIP' && !isFromCurrentMe && data.audioUrl) {
+              setIncomingVoiceClip({
+                audioUrl: data.audioUrl,
+                durationSec: data.durationSec,
+                ts: Date.now(),
+              });
+              try { playMessageReceivedSound(); } catch (e) {}
             }
 
             // Handle Global Match Announcement
@@ -265,21 +279,32 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     partnerPhoto?: string,
     videoMode: boolean = false
   ) => {
-    setCurrentCallMatchId(matchId);
-    setCallPartnerName(partnerName);
-    setCallPartnerPhoto(partnerPhoto);
-    setIsVideoCall(videoMode);
-    setCallStatus('RINGING');
-    setCallModalVisible(true);
-
     try {
       const session = await api.createVirtualChaiSession(matchId, videoMode);
+      setCurrentCallMatchId(matchId);
+      setCallPartnerName(partnerName);
+      setCallPartnerPhoto(partnerPhoto);
+      setIsVideoCall(videoMode);
       setCallingSession(session);
-    } catch (e) {
-      Alert.alert('Call Failed', 'Could not connect to the calling server. Please check your connection.');
+      setCallStatus('RINGING');
+      setCallModalVisible(true);
+    } catch (e: any) {
       setCallModalVisible(false);
       setCallStatus('ENDED');
       setCurrentCallMatchId(null);
+      if (e?.code === 'CALL_PURCHASE_REQUIRED') {
+        Alert.alert(
+          videoMode ? 'Video Virtual Chai Locked 📹' : 'Audio Virtual Chai Locked 📞',
+          e?.message ||
+            'Masked Audio & Video Virtual Chai is included in VIP Pass, or grab an Audio (₹39) / Video (₹79) Call Pack in VibeStore. Answering calls is always free!',
+          [
+            { text: 'Not Now', style: 'cancel' },
+            { text: 'Unlock in VibeStore →', onPress: () => router.push('/(tabs)/store') },
+          ]
+        );
+        return;
+      }
+      Alert.alert('Call Failed', 'Could not connect to the calling server. Please check your connection.');
     }
   };
 
@@ -300,6 +325,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     setCallingSession(null);
     setCallStatus('ENDED');
     setCurrentCallMatchId(null);
+    setIncomingVoiceClip(null);
 
     try {
       await api.sendCallSignal(matchIdToSignal, 'CALL_DECLINED');
@@ -316,6 +342,19 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     setCallingSession(null);
     setCallStatus('ENDED');
     setCurrentCallMatchId(null);
+    setIncomingVoiceClip(null);
+  };
+
+  const sendVoiceChaiClip = async (localUri: string, durationSec?: number): Promise<boolean> => {
+    if (!currentCallMatchId || !localUri) return false;
+    try {
+      const audioUrl = await api.uploadAudio(localUri);
+      if (!audioUrl) return false;
+      return await api.sendCallSignal(currentCallMatchId, 'CALL_VOICE_CLIP', { audioUrl, durationSec });
+    } catch (e) {
+      console.warn('[VirtualChai] Failed to send voice clip:', e);
+      return false;
+    }
   };
 
   return (
@@ -384,6 +423,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         recipientPhoto={callPartnerPhoto}
         initialVideo={isVideoCall}
         callStatus={callStatus}
+        incomingVoiceClip={incomingVoiceClip}
+        onSendVoiceClip={sendVoiceChaiClip}
         onAccept={acceptCall}
         onDecline={declineCall}
         onEndCall={endCall}
